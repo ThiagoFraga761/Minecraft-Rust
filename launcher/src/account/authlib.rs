@@ -33,6 +33,58 @@ const NO_PROFILE: &str =
 const NOT_A_SERVER: &str =
     "That address is not an authlib-injector authentication server (its API root answered no metadata).";
 
+/// The prefix `send` uses when a transport error swallowed the request (DNS refused, TCP reset,
+/// TLS negotiation dropped). Matching on the prefix is enough to tell transient from final: HTTP
+/// error paths all go through `yggdrasil_error` and never start with this string.
+const UNAVAILABLE_PREFIX: &str = "Could not reach ";
+
+/// True when an authlib call failed because the service gave no answer (as opposed to a
+/// definitive "no": invalid credentials, expired token, rate-limited, profile missing). Only
+/// transient failures are worth retrying.
+pub(super) fn is_transient(err: &str) -> bool {
+    err.starts_with(UNAVAILABLE_PREFIX)
+}
+
+/// `HORIZON_AUTH_RETRIES` extra tries on top of the first call, clamped `0..=5`; default 1,
+/// same name the game crates read so operators set it once. `0` means no retry.
+pub(super) fn configured_retries() -> u8 {
+    std::env::var("HORIZON_AUTH_RETRIES")
+        .ok()
+        .as_deref()
+        .and_then(|s| s.trim().parse::<u8>().ok().map(|n| n.min(5)))
+        .unwrap_or(1)
+}
+
+/// `HORIZON_AUTH_RETRY_MS` pause between those tries, default 500.
+pub(super) fn configured_retry_pause() -> std::time::Duration {
+    std::time::Duration::from_millis(
+        std::env::var("HORIZON_AUTH_RETRY_MS")
+            .ok()
+            .as_deref()
+            .and_then(|s| s.trim().parse::<u64>().ok())
+            .unwrap_or(500),
+    )
+}
+
+/// Retry `op` up to `retries` more times whenever its error is transient; any other answer
+/// stands. Same contract as the client's / server's has_joined retry. `0 retries` = call once.
+pub(super) fn with_retries<T>(
+    mut op: impl FnMut() -> Result<T, String>,
+    retries: u8,
+    pause: std::time::Duration,
+) -> Result<T, String> {
+    let mut left = retries;
+    loop {
+        match op() {
+            Err(e) if is_transient(&e) && left > 0 => {
+                left -= 1;
+                std::thread::sleep(pause);
+            }
+            result => return result,
+        }
+    }
+}
+
 /// The server's address as the player typed it, made a URL: `https://` when no scheme is given,
 /// no trailing slash. Plain `http://` only for this computer: the password must not cross a
 /// network in clear.
@@ -637,5 +689,61 @@ mod tests {
         invalidate(&mock.url, "a", "c").unwrap();
         let refused = Mock::start(vec![("/authserver/validate", 403, "{}", None)]);
         assert!(!validate(&refused.url, "a", "c").unwrap());
+    }
+
+    #[test]
+    fn transient_errors_retry_final_ones_do_not() {
+        use std::time::Duration;
+        // A fail-closed port: ureq returns a Transport error, `send` folds it into the
+        // "Could not reach …" sentinel that is_transient keys on. Any other authlib error
+        // (TOKEN_EXPIRED, INVALID_CREDENTIALS, NO_PROFILE, NOT_A_SERVER…) is final.
+        assert!(is_transient("Could not reach the authentication server. Check your internet connection."));
+        assert!(!is_transient(TOKEN_EXPIRED));
+        assert!(!is_transient(INVALID_CREDENTIALS));
+        assert!(!is_transient(NOT_A_SERVER));
+        assert!(!is_transient(RATE_LIMITED));
+
+        // retries = 0 → one call even on a transient error.
+        let mut asked = 0;
+        let r0 = with_retries(
+            || {
+                asked += 1;
+                Err::<(), _>("Could not reach foo. Check your internet connection.".into())
+            },
+            0,
+            Duration::ZERO,
+        );
+        assert_eq!(asked, 1);
+        assert!(r0.is_err());
+
+        // retries = 2 → up to three calls; a late Ok wins.
+        let mut asked = 0;
+        let r2 = with_retries(
+            || {
+                asked += 1;
+                if asked < 3 {
+                    Err::<u32, _>("Could not reach foo. Check your internet connection.".into())
+                } else {
+                    Ok(42)
+                }
+            },
+            2,
+            Duration::ZERO,
+        );
+        assert_eq!(r2, Ok(42));
+        assert_eq!(asked, 3);
+
+        // A final error on the first call is not retried, even with retries > 0.
+        let mut asked = 0;
+        let r_final = with_retries(
+            || {
+                asked += 1;
+                Err::<(), _>(TOKEN_EXPIRED.into())
+            },
+            3,
+            Duration::ZERO,
+        );
+        assert_eq!(asked, 1, "a final error stops the loop");
+        assert_eq!(r_final.unwrap_err(), TOKEN_EXPIRED);
     }
 }

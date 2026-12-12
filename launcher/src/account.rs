@@ -732,15 +732,28 @@ fn check_authlib(
         return Check::NoAnswer(authlib::TOKEN_EXPIRED.into(), secrets);
     };
     progress(Phase::Minecraft);
+    // Both validate and refresh retry on transient failures (DNS blip, TCP reset, TLS drop).
+    // Final answers — token expired, profile gone, invalid credentials, rate-limited — stand
+    // on the first call. HORIZON_AUTH_RETRIES / _RETRY_MS configure both.
+    let retries = authlib::configured_retries();
+    let pause = authlib::configured_retry_pause();
     let refresh = force
-        || match authlib::validate(&root, &secrets.minecraft_token, &secrets.refresh_token) {
+        || match authlib::with_retries(
+            || authlib::validate(&root, &secrets.minecraft_token, &secrets.refresh_token),
+            retries,
+            pause,
+        ) {
             Ok(holds) => !holds,
             Err(e) => return Check::NoAnswer(e, secrets),
         };
     if !refresh {
         return Check::Plays(account.clone(), secrets);
     }
-    match authlib::refresh(&root, &secrets.minecraft_token, &secrets.refresh_token) {
+    match authlib::with_retries(
+        || authlib::refresh(&root, &secrets.minecraft_token, &secrets.refresh_token),
+        retries,
+        pause,
+    ) {
         Ok((renewed, _)) if renewed.uuid != account.uuid => {
             secrets.sign_in_required = true;
             Check::NoAnswer(
