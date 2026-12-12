@@ -323,19 +323,52 @@ pub fn join_request(session: &AuthSession, server_hash: &str) -> String {
     .to_string()
 }
 
+/// `HORIZON_AUTH_RETRIES` names how many extra tries a join or verify gets
+/// when the service gave no answer. Default 1; clamped to `0..=5` so a bad
+/// value can't burn minutes on login. `0` means one call, no retries.
+pub fn configured_retries() -> u8 {
+    std::env::var("HORIZON_AUTH_RETRIES")
+        .ok()
+        .as_deref()
+        .and_then(parse_retries)
+        .unwrap_or(1)
+}
+
+/// `HORIZON_AUTH_RETRY_MS` names the pause between those extra tries. Default 500.
+pub fn configured_retry_pause() -> Duration {
+    Duration::from_millis(
+        std::env::var("HORIZON_AUTH_RETRY_MS")
+            .ok()
+            .as_deref()
+            .and_then(|s| s.trim().parse::<u64>().ok())
+            .unwrap_or(500),
+    )
+}
+
+/// Pure: `None` for unparseable, else clamped to `0..=5`.
+fn parse_retries(raw: &str) -> Option<u8> {
+    raw.trim().parse::<u8>().ok().map(|n| n.min(5))
+}
+
 /// A call that got no answer is worth one more try — a join only records the
 /// server's hash, and a verify only reads the session's state, so both are
 /// safe to repeat. Any other answer is the service's own and stands.
-fn with_one_retry<T>(
+/// `retries` = extra calls on top of the first (so `1` reproduces the old
+/// with_one_retry); `0` means call once and stop.
+fn with_retries<T>(
     mut op: impl FnMut() -> Result<T, JoinError>,
+    retries: u8,
     pause: Duration,
 ) -> Result<T, JoinError> {
-    match op() {
-        Err(JoinError::Unavailable) => {
-            std::thread::sleep(pause);
-            op()
+    let mut left = retries;
+    loop {
+        match op() {
+            Err(JoinError::Unavailable) if left > 0 => {
+                left -= 1;
+                std::thread::sleep(pause);
+            }
+            result => return result,
         }
-        result => result,
     }
 }
 
@@ -346,9 +379,10 @@ fn with_one_retry<T>(
 /// (`{auth_server}/sessionserver/session/minecraft/join`) in Yggdrasil's own
 /// shape; for a Microsoft account it goes through the services discovery.
 pub fn join_server(session: &AuthSession, server_hash: &str) -> Result<(), JoinError> {
-    with_one_retry(
+    with_retries(
         || join_server_once(session, server_hash),
-        Duration::from_millis(500),
+        configured_retries(),
+        configured_retry_pause(),
     )
 }
 
@@ -660,9 +694,10 @@ pub fn has_joined(
     }
     let separator = if url.contains('?') { '&' } else { '?' };
     let request = format!("{url}{separator}{query}");
-    with_one_retry(
+    with_retries(
         || has_joined_once(&request),
-        Duration::from_millis(500),
+        configured_retries(),
+        configured_retry_pause(),
     )
 }
 
@@ -714,15 +749,16 @@ mod tests {
 
     const UUID: u128 = 0x069a79f444e94726a5befca90e38aaf5;
 
-    /// Runs `with_one_retry` over these answers, in order: the result and how
-    /// many it asked for.
+    /// Runs the default-shaped retry (1 extra try) over these answers, in order: the result
+    /// and how many it asked for.
     fn joined(answers: &[Result<(), JoinError>]) -> (Result<(), JoinError>, usize) {
         let mut asked = 0;
-        let result = with_one_retry(
+        let result = with_retries(
             || {
                 asked += 1;
                 answers[asked - 1].clone()
             },
+            1,
             Duration::ZERO,
         );
         (result, asked)
@@ -738,8 +774,8 @@ mod tests {
 
     #[test]
     fn a_verify_with_no_answer_is_tried_once_more_too() {
-        // with_one_retry is generic now; the verify's T = Option<JoinedProfile>.
-        // Same contract: Unavailable retries once, any other answer stands.
+        // with_retries is generic; the verify's T = Option<JoinedProfile>.
+        // Same contract: Unavailable retries, any other answer stands.
         let profile = Some(JoinedProfile {
             uuid: UUID,
             properties: Vec::new(),
@@ -750,7 +786,7 @@ mod tests {
         ]
         .into_iter();
         assert_eq!(
-            with_one_retry(|| answers.next().unwrap(), Duration::ZERO).unwrap(),
+            with_retries(|| answers.next().unwrap(), 1, Duration::ZERO).unwrap(),
             profile,
         );
         // A "the player did not join" is final — not retried.
@@ -759,8 +795,57 @@ mod tests {
             asked += 1;
             Ok::<Option<JoinedProfile>, JoinError>(None)
         };
-        assert_eq!(with_one_retry(&mut once, Duration::ZERO).unwrap(), None);
+        assert_eq!(
+            with_retries(&mut once, 1, Duration::ZERO).unwrap(),
+            None,
+        );
         assert_eq!(asked, 1, "a service answer stands on the first call");
+    }
+
+    #[test]
+    fn retries_are_configurable_and_zero_means_one_call_only() {
+        let parse = parse_retries;
+        assert_eq!(parse("0"), Some(0));
+        assert_eq!(parse("3"), Some(3));
+        // Out-of-range input is clamped so a bad env can't hang login.
+        assert_eq!(parse("99"), Some(5));
+        assert_eq!(parse("  2  "), Some(2));
+        assert_eq!(parse(""), None, "empty falls back to default");
+        assert_eq!(parse("-1"), None);
+        assert_eq!(parse("abc"), None);
+
+        // retries = 0 → one call, no retry even on Unavailable.
+        let mut asked = 0;
+        let r0 = with_retries(
+            || {
+                asked += 1;
+                Err::<(), JoinError>(JoinError::Unavailable)
+            },
+            0,
+            Duration::ZERO,
+        );
+        assert!(r0.is_err());
+        assert_eq!(asked, 1, "zero retries means stop after the first Unavailable");
+
+        // retries = 3 → up to four calls; the fourth standing answer wins.
+        let mut asked = 0;
+        let answers = [
+            Err(JoinError::Unavailable),
+            Err(JoinError::Unavailable),
+            Err(JoinError::Unavailable),
+            Ok(()),
+        ];
+        let r3 = with_retries(
+            || {
+                let out = answers[asked].clone();
+                asked += 1;
+                out
+            },
+            3,
+            Duration::ZERO,
+        );
+        assert_eq!(r3, Ok(()));
+        assert_eq!(asked, 4, "three retries on top of the first call = four calls");
     }
 
     #[test]

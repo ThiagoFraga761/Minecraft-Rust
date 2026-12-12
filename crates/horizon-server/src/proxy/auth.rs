@@ -147,14 +147,42 @@ fn has_joined(name: &str, hash: &str) -> Result<Option<Profile>, String> {
     let separator = if verify_url.contains('?') { '&' } else { '?' };
     let query = format!("username={}&serverId={}", encode(name), encode(hash));
     let request = format!("{verify_url}{separator}{query}");
-    with_one_retry(
+    with_retries(
         || has_joined_once(&request),
-        Duration::from_millis(500),
+        configured_retries(),
+        configured_retry_pause(),
     )
 }
 
+/// `HORIZON_AUTH_RETRIES` names how many extra tries a verify gets on top of
+/// the first call. Clamped `0..=5`; default 1 — matches the client. `0` =
+/// single call.
+fn configured_retries() -> u8 {
+    std::env::var("HORIZON_AUTH_RETRIES")
+        .ok()
+        .as_deref()
+        .and_then(parse_retries)
+        .unwrap_or(1)
+}
+
+/// `HORIZON_AUTH_RETRY_MS` names the pause between those extra tries. Default 500.
+fn configured_retry_pause() -> Duration {
+    Duration::from_millis(
+        std::env::var("HORIZON_AUTH_RETRY_MS")
+            .ok()
+            .as_deref()
+            .and_then(|s| s.trim().parse::<u64>().ok())
+            .unwrap_or(500),
+    )
+}
+
+/// `None` for unparseable, else clamped to `0..=5`.
+fn parse_retries(raw: &str) -> Option<u8> {
+    raw.trim().parse::<u8>().ok().map(|n| n.min(5))
+}
+
 /// One call to the verify endpoint: `Err(VerifyError::Unavailable)` only when the service
-/// answered nothing (so [`with_one_retry`] knows it is worth one more try). A `204 / 403 / 404`
+/// answered nothing (so [`with_retries`] knows it is worth another try). A `204 / 403 / 404`
 /// is the service saying no, kept as `Ok(None)` and not retried.
 fn has_joined_once(request: &str) -> Result<Option<Profile>, VerifyError> {
     match agent().get(request).call() {
@@ -187,19 +215,23 @@ impl From<VerifyError> for String {
     }
 }
 
-/// A verify that got no answer is worth one more try — the same contract the client's own
-/// join uses. The second call's answer is final, Unavailable included.
-fn with_one_retry<T>(
+/// A verify that got no answer is worth `retries` more tries — same contract as the
+/// client's own join. `0` means one call; the last call's answer is final.
+fn with_retries<T>(
     mut op: impl FnMut() -> Result<T, VerifyError>,
+    retries: u8,
     pause: Duration,
 ) -> Result<T, String> {
-    match op() {
-        Err(VerifyError::Unavailable(_)) => {
-            std::thread::sleep(pause);
-            op().map_err(Into::into)
+    let mut left = retries;
+    loop {
+        match op() {
+            Err(VerifyError::Unavailable(_)) if left > 0 => {
+                left -= 1;
+                std::thread::sleep(pause);
+            }
+            Ok(v) => return Ok(v),
+            Err(e) => return Err(e.into()),
         }
-        Ok(v) => Ok(v),
-        Err(e) => Err(e.into()),
     }
 }
 
@@ -277,31 +309,73 @@ mod tests {
             Ok(None),
         ]
         .into_iter();
-        let got = with_one_retry(|| answers.next().unwrap(), Duration::ZERO)
+        let got = with_retries(|| answers.next().unwrap(), 1, Duration::ZERO)
             .expect("the second try's Ok(None) wins");
         assert!(got.is_none());
-        // Two no-answers: the second is final (an error reaches the caller).
+        // Two no-answers with 1 retry: the second is final (an error reaches the caller).
         let mut asked = 0;
-        let twice = with_one_retry(
+        let twice = with_retries(
             || {
                 asked += 1;
                 Err::<Option<Profile>, VerifyError>(VerifyError::Unavailable("still down".into()))
             },
+            1,
             Duration::ZERO,
         );
         assert_eq!(asked, 2);
         assert!(twice.is_err());
         // A Final error is not retried.
         let mut asked = 0;
-        let final_err = with_one_retry(
+        let final_err = with_retries(
             || {
                 asked += 1;
                 Err::<Option<Profile>, VerifyError>(VerifyError::Final("bad request".into()))
             },
+            1,
             Duration::ZERO,
         );
         assert_eq!(asked, 1, "a final answer is not retried");
         assert!(final_err.is_err());
+    }
+
+    #[test]
+    fn retries_count_is_configurable_and_clamped() {
+        // Parser trims and clamps 0..=5; a broken env can't stall a login forever.
+        assert_eq!(parse_retries("0"), Some(0));
+        assert_eq!(parse_retries("5"), Some(5));
+        assert_eq!(parse_retries(" 99 "), Some(5));
+        assert_eq!(parse_retries(""), None);
+        assert_eq!(parse_retries("-2"), None);
+        // retries = 0: only the first call runs, Unavailable reaches the caller.
+        let mut asked = 0;
+        let r0 = with_retries(
+            || {
+                asked += 1;
+                Err::<Option<Profile>, VerifyError>(VerifyError::Unavailable("down".into()))
+            },
+            0,
+            Duration::ZERO,
+        );
+        assert_eq!(asked, 1);
+        assert!(r0.is_err());
+        // retries = 3: four calls max, the standing Ok wins.
+        let mut asked = 0;
+        let r3 = with_retries(
+            || {
+                asked += 1;
+                if asked < 4 {
+                    Err::<Option<Profile>, VerifyError>(VerifyError::Unavailable(
+                        format!("down #{asked}"),
+                    ))
+                } else {
+                    Ok(None)
+                }
+            },
+            3,
+            Duration::ZERO,
+        );
+        assert_eq!(asked, 4);
+        assert!(r3.unwrap().is_none());
     }
 
     #[test]
