@@ -10,6 +10,20 @@ use std::time::Duration;
 /// The account service's discovery document; `HORIZON_API_DISCOVERY` names another one, as the game's does.
 const DISCOVERY: &str = "https://discovery.minecraftservices.com/minecraft/client";
 
+/// `HORIZON_AUTH_SERVER` points verify at an authlib-injector API root (ely.by,
+/// LittleSkin, or one of the operator's own) instead of Mojang's session server.
+/// The equivalent of running authlib-injector's `-javaagent=…` on a vanilla
+/// server. Empty is treated as unset.
+fn auth_server_override() -> Option<String> {
+    normalize_auth_server(std::env::var("HORIZON_AUTH_SERVER").ok().as_deref())
+}
+
+/// Trim and refuse empty, kept pure so the test can exercise it without touching env.
+fn normalize_auth_server(raw: Option<&str>) -> Option<String> {
+    raw.map(|s| s.trim_end_matches('/').trim().to_owned())
+        .filter(|s| !s.is_empty())
+}
+
 /// Who is joining, as the account service (or the offline name) says.
 pub struct Profile {
     pub uuid: u128,
@@ -110,20 +124,29 @@ fn discovery_url() -> String {
 
 /// HasJoinedMinecraftServer: `Ok(None)` when the player did not join with this hash.
 fn has_joined(name: &str, hash: &str) -> Result<Option<Profile>, String> {
-    let doc: serde_json::Value = agent()
-        .get(&discovery_url())
-        .call()
-        .map_err(|e| e.to_string())?
-        .into_string()
-        .map_err(|e| e.to_string())
-        .and_then(|t| serde_json::from_str(&t).map_err(|e| e.to_string()))?;
-    let url = doc
-        .pointer("/discovery/session/endpoints/verify/uri")
-        .and_then(|u| u.as_str())
-        .ok_or("no session verify endpoint")?;
-    let separator = if url.contains('?') { '&' } else { '?' };
+    let verify_url = match auth_server_override() {
+        // authlib-injector's yggdrasil layout: {root}/sessionserver/session/minecraft/hasJoined.
+        Some(root) => format!("{root}/sessionserver/session/minecraft/hasJoined"),
+        None => {
+            let doc: serde_json::Value = agent()
+                .get(&discovery_url())
+                .call()
+                .map_err(|e| e.to_string())?
+                .into_string()
+                .map_err(|e| e.to_string())
+                .and_then(|t| serde_json::from_str(&t).map_err(|e| e.to_string()))?;
+            doc.pointer("/discovery/session/endpoints/verify/uri")
+                .and_then(|u| u.as_str())
+                .ok_or("no session verify endpoint")?
+                .to_owned()
+        }
+    };
+    let separator = if verify_url.contains('?') { '&' } else { '?' };
     let query = format!("username={}&serverId={}", encode(name), encode(hash));
-    match agent().get(&format!("{url}{separator}{query}")).call() {
+    match agent()
+        .get(&format!("{verify_url}{separator}{query}"))
+        .call()
+    {
         Ok(response) => Ok(parse_joined(&response.into_string().unwrap_or_default())),
         Err(ureq::Error::Status(204 | 403 | 404, _)) => Ok(None),
         Err(e) => Err(e.to_string()),
@@ -193,5 +216,17 @@ mod tests {
         assert!(!valid_name(""));
         assert!(!valid_name("a name"));
         assert!(!valid_name("seventeen_chars_xx"));
+    }
+
+    #[test]
+    fn normalize_auth_server_trims_and_refuses_empty() {
+        assert_eq!(normalize_auth_server(None), None);
+        assert_eq!(normalize_auth_server(Some("")), None, "unset is empty");
+        assert_eq!(normalize_auth_server(Some("   ")), None);
+        assert_eq!(
+            normalize_auth_server(Some("https://authserver.ely.by/api/authlib-injector/"))
+                .as_deref(),
+            Some("https://authserver.ely.by/api/authlib-injector"),
+        );
     }
 }

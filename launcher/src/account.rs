@@ -2584,6 +2584,13 @@ fn session_file(game_home: &Path, pass: Launch, env: Vec<(&'static str, String)>
         ..GameSession::default()
     };
     if let Some((account, secrets)) = pass.session {
+        // A yggdrasil account that plays here also hosts here: the game's LAN / dedicated server
+        // paths read `HORIZON_AUTH_SERVER` to verify incoming guests against the same root
+        // (authlib-injector semantics: one server, one auth root). Microsoft accounts leave the
+        // variable alone so the stock session service keeps serving them.
+        if let Some(root) = secrets.auth_server() {
+            out.env.push(("HORIZON_AUTH_SERVER", root.to_owned()));
+        }
         match write_launch_session_file(&game_home.join("sessions"), &account, &secrets) {
             Ok(file) => out.file = Some(file),
             Err(e) => out.offline = Some(e),

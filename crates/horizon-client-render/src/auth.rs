@@ -14,6 +14,23 @@ pub const DEFAULT_DISCOVERY: &str = "https://discovery.minecraftservices.com/min
 /// A session file older than this is refused: it can't be replayed later.
 const MAX_SESSION_FILE_AGE: Duration = Duration::from_secs(120);
 
+/// `HORIZON_AUTH_SERVER` names an authlib-injector API root (ely.by, LittleSkin
+/// or one of the player's own). When set, join_server and has_joined skip the
+/// services discovery and talk to `{root}/sessionserver/session/minecraft/…`
+/// — the Horizon equivalent of authlib-injector's `-javaagent=…` for servers
+/// that accept yggdrasil accounts.
+pub fn auth_server_override() -> Option<String> {
+    normalize_auth_server(std::env::var("HORIZON_AUTH_SERVER").ok().as_deref())
+}
+
+/// Trim and refuse empty, so `/sessionserver/…` paths concatenate cleanly.
+/// Kept apart from the env read so it is unit-testable without mutating process state
+/// (the crate forbids `unsafe`, and the stable `set_var` is `unsafe` since 2024).
+fn normalize_auth_server(raw: Option<&str>) -> Option<String> {
+    raw.map(|s| s.trim_end_matches('/').trim().to_owned())
+        .filter(|s| !s.is_empty())
+}
+
 /// A signed-in account (vanilla's User with type msa, or an authlib-injector
 /// Yggdrasil account: `auth_server` holds its API root; the session service
 /// call goes to that root's `sessionserver/session/minecraft/join` instead).
@@ -336,7 +353,12 @@ pub fn join_server(session: &AuthSession, server_hash: &str) -> Result<(), JoinE
 }
 
 fn join_server_once(session: &AuthSession, server_hash: &str) -> Result<(), JoinError> {
-    let url = match &session.auth_server {
+    // Precedence: the session's own `auth_server` (an authlib-injector account) first; then
+    // `HORIZON_AUTH_SERVER` (a Microsoft account whose game runs against another yggdrasil
+    // root, which is unusual but kept for symmetry with has_joined); otherwise discovery.
+    let url = match session.auth_server.as_deref().map(str::to_owned)
+        .or_else(auth_server_override)
+    {
         Some(root) => format!("{root}/sessionserver/session/minecraft/join"),
         None => {
             let doc = discovery()?;
@@ -617,8 +639,15 @@ pub fn has_joined(
     server_hash: &str,
     ip: Option<std::net::IpAddr>,
 ) -> Result<Option<JoinedProfile>, JoinError> {
-    let doc = discovery()?;
-    let url = endpoint(&doc, "session", "verify").ok_or(JoinError::Unavailable)?;
+    // `HORIZON_AUTH_SERVER` points this verify at an authlib-injector root instead of Mojang's
+    // session server. Without it, we go through services discovery like vanilla.
+    let url = match auth_server_override() {
+        Some(root) => format!("{root}/sessionserver/session/minecraft/hasJoined"),
+        None => {
+            let doc = discovery()?;
+            endpoint(&doc, "session", "verify").ok_or(JoinError::Unavailable)?
+        }
+    };
     let mut query = format!(
         "username={}&serverId={}",
         url_encode(name),
@@ -952,6 +981,22 @@ mod tests {
         assert!(chat_keys_for(103).is_none());
         CHAT_KEYS.lock().unwrap().remove(&101);
         CHAT_KEYS.lock().unwrap().remove(&102);
+    }
+
+    #[test]
+    fn normalize_auth_server_trims_and_refuses_empty() {
+        assert_eq!(normalize_auth_server(None), None);
+        assert_eq!(normalize_auth_server(Some("")), None, "unset reads as empty");
+        assert_eq!(normalize_auth_server(Some("   ")), None, "whitespace is empty");
+        assert_eq!(
+            normalize_auth_server(Some("https://authserver.ely.by/api/authlib-injector/"))
+                .as_deref(),
+            Some("https://authserver.ely.by/api/authlib-injector"),
+        );
+        assert_eq!(
+            normalize_auth_server(Some("https://littleskin.cn/api/yggdrasil")).as_deref(),
+            Some("https://littleskin.cn/api/yggdrasil"),
+        );
     }
 
     #[test]

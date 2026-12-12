@@ -1151,6 +1151,44 @@ fn session_files_are_private_and_complete() {
 }
 
 #[test]
+fn yggdrasil_session_files_carry_their_auth_server() {
+    let dir = std::env::temp_dir().join(format!("horizon-launcher-yggdrasil-{}", std::process::id()));
+    let account = Account {
+        uuid: UUID.into(),
+        name: "Notch".into(),
+        skin: None,
+        cape: None,
+    };
+    let secrets = Secrets {
+        refresh_token: "r".into(),
+        sign_in_required: false,
+        minecraft_token: "ely-token".into(),
+        minecraft_expires_at: 1,
+        xuid: None,
+        owns: true,
+        provider: Provider::AuthlibInjector,
+        auth_server: Some("https://authserver.ely.by/api/authlib-injector".into()),
+    };
+    let path = write_session_file(&dir, &account, &secrets).unwrap();
+    let v: Value = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+    assert_eq!(
+        v,
+        json!({
+            "name": "Notch",
+            "uuid": UUID,
+            "access_token": "ely-token",
+            "user_type": "mojang",
+            "auth_server": "https://authserver.ely.by/api/authlib-injector",
+        })
+    );
+    assert!(
+        !v.to_string().contains("\"r\""),
+        "the refresh token never leaves the keychain, provider aside",
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
 fn client_id_is_configuration() {
     // The run-time variable overrides; empty means not configured.
     std::env::set_var("HORIZON_MSA_CLIENT_ID", " ");
