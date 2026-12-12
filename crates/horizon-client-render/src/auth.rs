@@ -510,7 +510,12 @@ pub fn prepare_chat_keys(now: bool) {
 }
 
 /// Prepare keys for this player, independently of the other local accounts.
+/// Yggdrasil accounts have no `player/getCertificates` endpoint and no signed
+/// chat: nothing to fetch, nothing to keep, chat goes out unsigned.
 pub fn prepare_chat_keys_for(session: Arc<AuthSession>, now: bool) {
+    if session.auth_server.is_some() {
+        return;
+    }
     let uuid = session.uuid;
     let mut accounts = CHAT_KEYS.lock().unwrap();
     let keys = accounts.entry(uuid).or_default();
@@ -947,6 +952,24 @@ mod tests {
         assert!(chat_keys_for(103).is_none());
         CHAT_KEYS.lock().unwrap().remove(&101);
         CHAT_KEYS.lock().unwrap().remove(&102);
+    }
+
+    #[test]
+    fn yggdrasil_accounts_never_queue_a_chat_key_fetch() {
+        // An authlib-injector session has no services discovery, so a fetch would hit
+        // the wrong host and burn a thread every hour: the prepare is a no-op there,
+        // and chat_keys_for stays None without ever reaching for CHAT_KEYS.
+        let yggdrasil = AuthSession::parse(
+            r#"{"name":"A","uuid":"069a79f444e94726a5befca90e38aaf5","access_token":"t","user_type":"mojang","auth_server":"https://authserver.ely.by/api/authlib-injector"}"#,
+        )
+        .unwrap();
+        let uuid = yggdrasil.uuid;
+        prepare_chat_keys_for(Arc::new(yggdrasil), true);
+        assert!(chat_keys_for(uuid).is_none());
+        assert!(
+            !CHAT_KEYS.lock().unwrap().contains_key(&uuid),
+            "yggdrasil must leave no row behind",
+        );
     }
 
     #[test]

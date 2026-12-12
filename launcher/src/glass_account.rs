@@ -61,138 +61,80 @@ impl Launcher {
             state,
             Some(account::SignInState::Starting | account::SignInState::Working(_))
         );
-        let server_focused = self.authlib_server_focused;
-        let user_focused = self.authlib_user_focused;
-        let pass_focused = self.authlib_pass_focused;
-        let server_field = div()
-            .id("al-server")
-            .track_focus(&self.authlib_server_focus)
-            .flex()
-            .items_center()
-            .w_full()
-            .h(px(40.))
-            .px(px(12.))
-            .rounded(px(radius::ROW))
-            .overflow_hidden()
-            .bg(white(0.08))
-            .border_1()
-            .border_color(if server_focused {
-                white(ui::edge::ACTIVE)
-            } else {
-                white(ui::edge::REST)
-            })
-            .font_family(horizon_theme::glass::FONT)
-            .text_size(px(14.))
-            .cursor_text()
-            .child(line_edit::content_with(
-                &self.authlib_server_input,
-                &t,
-                server_focused,
-                false,
-                false,
-                tr("ely.by, littleskin, or https://example.com/api/yggdrasil").into(),
-            ))
-            .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
-                window.focus(&this.authlib_server_focus, cx);
-                cx.notify();
-            }))
-            .on_key_down(cx.listener(|this, ev: &KeyDownEvent, window, cx| {
-                match line_edit::handle(&mut this.authlib_server_input, ev, cx) {
-                    line_edit::Key::Pass => return,
-                    line_edit::Key::Escape => window.blur(cx),
-                    line_edit::Key::Enter => this.start_authlib_sign_in(),
-                    _ => {}
-                }
-                cx.stop_propagation();
-                cx.notify();
-            }));
-        let server_field = line_edit::mouse(server_field, cx, |this| &mut this.authlib_server_input);
-        let user_field = div()
-            .id("al-user")
-            .track_focus(&self.authlib_user_focus)
-            .flex()
-            .items_center()
-            .w_full()
-            .h(px(40.))
-            .px(px(12.))
-            .rounded(px(radius::ROW))
-            .overflow_hidden()
-            .bg(white(0.08))
-            .border_1()
-            .border_color(if user_focused {
-                white(ui::edge::ACTIVE)
-            } else {
-                white(ui::edge::REST)
-            })
-            .font_family(horizon_theme::glass::FONT)
-            .text_size(px(14.))
-            .cursor_text()
-            .child(line_edit::content(
-                &self.authlib_user_input,
-                &t,
-                user_focused,
-                false,
-                false,
-                "Username or email",
-            ))
-            .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
-                window.focus(&this.authlib_user_focus, cx);
-                cx.notify();
-            }))
-            .on_key_down(cx.listener(|this, ev: &KeyDownEvent, window, cx| {
-                match line_edit::handle(&mut this.authlib_user_input, ev, cx) {
-                    line_edit::Key::Pass => return,
-                    line_edit::Key::Escape => window.blur(cx),
-                    line_edit::Key::Enter => this.start_authlib_sign_in(),
-                    _ => {}
-                }
-                cx.stop_propagation();
-                cx.notify();
-            }));
-        let user_field = line_edit::mouse(user_field, cx, |this| &mut this.authlib_user_input);
-        let pass_field = div()
-            .id("al-pass")
-            .track_focus(&self.authlib_pass_focus)
-            .flex()
-            .items_center()
-            .w_full()
-            .h(px(40.))
-            .px(px(12.))
-            .rounded(px(radius::ROW))
-            .overflow_hidden()
-            .bg(white(0.08))
-            .border_1()
-            .border_color(if pass_focused {
-                white(ui::edge::ACTIVE)
-            } else {
-                white(ui::edge::REST)
-            })
-            .font_family(horizon_theme::glass::FONT)
-            .text_size(px(14.))
-            .cursor_text()
-            .child(line_edit::content(
-                &self.authlib_pass_input,
-                &t,
-                pass_focused,
-                false,
-                true,
-                "Password",
-            ))
-            .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
-                window.focus(&this.authlib_pass_focus, cx);
-                cx.notify();
-            }))
-            .on_key_down(cx.listener(|this, ev: &KeyDownEvent, window, cx| {
-                match line_edit::handle(&mut this.authlib_pass_input, ev, cx) {
-                    line_edit::Key::Pass => return,
-                    line_edit::Key::Escape => window.blur(cx),
-                    line_edit::Key::Enter => this.start_authlib_sign_in(),
-                    _ => {}
-                }
-                cx.stop_propagation();
-                cx.notify();
-            }));
-        let pass_field = line_edit::mouse(pass_field, cx, |this| &mut this.authlib_pass_input);
+        // One row on the form: the box, the LineEdit inside it, focus + Enter + Escape, mouse.
+        // `$mask` = password dots; `$placeholder` is an already-translated SharedString.
+        macro_rules! authlib_row {
+            ($id:expr, $focus:ident, $focused:ident, $input:ident, $mask:expr, $placeholder:expr $(,)?) => {{
+                let focused = self.$focused;
+                let field = div()
+                    .id($id)
+                    .track_focus(&self.$focus)
+                    .flex()
+                    .items_center()
+                    .w_full()
+                    .h(px(40.))
+                    .px(px(12.))
+                    .rounded(px(radius::ROW))
+                    .overflow_hidden()
+                    .bg(white(0.08))
+                    .border_1()
+                    .border_color(if focused {
+                        white(ui::edge::ACTIVE)
+                    } else {
+                        white(ui::edge::REST)
+                    })
+                    .font_family(horizon_theme::glass::FONT)
+                    .text_size(px(14.))
+                    .cursor_text()
+                    .child(line_edit::content_with(
+                        &self.$input,
+                        &t,
+                        focused,
+                        false,
+                        $mask,
+                        $placeholder,
+                    ))
+                    .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
+                        window.focus(&this.$focus, cx);
+                        cx.notify();
+                    }))
+                    .on_key_down(cx.listener(|this, ev: &KeyDownEvent, window, cx| {
+                        match line_edit::handle(&mut this.$input, ev, cx) {
+                            line_edit::Key::Pass => return,
+                            line_edit::Key::Escape => window.blur(cx),
+                            line_edit::Key::Enter => this.start_authlib_sign_in(),
+                            _ => {}
+                        }
+                        cx.stop_propagation();
+                        cx.notify();
+                    }));
+                line_edit::mouse(field, cx, |this| &mut this.$input)
+            }};
+        }
+        let server_field = authlib_row!(
+            "al-server",
+            authlib_server_focus,
+            authlib_server_focused,
+            authlib_server_input,
+            false,
+            tr("ely.by, littleskin, or https://example.com/api/yggdrasil").into(),
+        );
+        let user_field = authlib_row!(
+            "al-user",
+            authlib_user_focus,
+            authlib_user_focused,
+            authlib_user_input,
+            false,
+            tr("Username or email").into(),
+        );
+        let pass_field = authlib_row!(
+            "al-pass",
+            authlib_pass_focus,
+            authlib_pass_focused,
+            authlib_pass_input,
+            true,
+            tr("Password").into(),
+        );
         let status_line: Option<AnyElement> = match &state {
             Some(account::SignInState::Starting) => Some(
                 ui::text(13., FontWeight::NORMAL, 0.70)
