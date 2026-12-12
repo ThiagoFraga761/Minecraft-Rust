@@ -52,6 +52,9 @@ pub struct Status {
     pub state: State,
     pub expires_at: Option<u64>,
     pub message: String,
+    /// An authlib-injector account's server (its API root); none for a Microsoft account.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub auth_server: Option<String>,
 }
 
 const DAMAGED_SIGN_IN: &str = "Could not read the saved sign-in. Sign in again.";
@@ -76,6 +79,7 @@ impl Status {
             },
             expires_at: None,
             message: message.into(),
+            auth_server: None,
         }
     }
 
@@ -83,7 +87,7 @@ impl Status {
         let state = match secrets {
             None => State::SignInRequired,
             Some(s) if s.sign_in_required => State::SignInRequired,
-            Some(s) if !s.owns => State::OwnershipRequired,
+            Some(s) if !s.owns && s.provider() == Provider::Microsoft => State::OwnershipRequired,
             Some(s) if s.minecraft_expires_at <= now() + RENEW_BEFORE => State::NeedsRefresh,
             Some(_) => State::Ready,
         };
@@ -91,8 +95,12 @@ impl Status {
             state,
             expires_at: secrets.map(|s| s.minecraft_expires_at),
             message: String::new(),
+            auth_server: secrets.and_then(|s| s.auth_server().map(str::to_owned)),
         };
         status.message = match state {
+            State::SignInRequired if status.auth_server.is_some() => {
+                "Sign in again with the authentication server's password.".into()
+            }
             State::SignInRequired => "Sign in again in your browser.".into(),
             State::OwnershipRequired => {
                 "Check Minecraft: Java Edition ownership and your profile at minecraft.net.".into()
@@ -292,6 +300,18 @@ pub(super) fn refresh_account(
                     }
                     (Status::from_secrets(Some(&s)), s)
                 }
+                Check::Plays(renewed, s) => {
+                    let mut saved = Accounts::load_from(accounts);
+                    if saved
+                        .accounts
+                        .iter()
+                        .any(|a| a.uuid == renewed.uuid && *a != renewed)
+                    {
+                        saved.update(renewed);
+                        let _ = saved.save_to(accounts);
+                    }
+                    (Status::from_secrets(Some(&s)), s)
+                }
                 Check::DoesNot(s) => (Status::from_secrets(Some(&s)), s),
                 Check::NoAnswer(e, s) => {
                     let mut status = Status::from_secrets(Some(&s));
@@ -396,19 +416,31 @@ pub(super) fn join_server_with(
         let _operation = lock(store)?;
         read(store, &account.uuid)?.ok_or("Sign in with a Minecraft account first.")?
     };
-    let body = json!({
-        "accessToken": secrets.minecraft_token,
-        "selectedProfile": account.uuid,
-        "serverId": server_id,
-    });
-    let url = format!("{session}/session/minecraft/join");
-    match send(
-        request_to("POST", &url),
-        Some(Body::Json(body)),
-        "Mojang's session server",
-    )? {
-        (200..=299, _) => Ok(()),
-        (403, _) => Err("Mojang could not confirm your account. Sign in again and retry.".into()),
-        _ => Err("Mojang's session server is not answering. Try again later.".into()),
+    match secrets.provider() {
+        Provider::Microsoft => {
+            let body = json!({
+                "accessToken": secrets.minecraft_token,
+                "selectedProfile": account.uuid,
+                "serverId": server_id,
+            });
+            let url = format!("{session}/session/minecraft/join");
+            match send(
+                request_to("POST", &url),
+                Some(Body::Json(body)),
+                "Mojang's session server",
+            )? {
+                (200..=299, _) => Ok(()),
+                (403, _) => {
+                    Err("Mojang could not confirm your account. Sign in again and retry.".into())
+                }
+                _ => Err("Mojang's session server is not answering. Try again later.".into()),
+            }
+        }
+        Provider::AuthlibInjector => super::authlib::join_server(
+            secrets.auth_server().ok_or("Sign in again.")?,
+            &secrets.minecraft_token,
+            &account.uuid,
+            server_id,
+        ),
     }
 }

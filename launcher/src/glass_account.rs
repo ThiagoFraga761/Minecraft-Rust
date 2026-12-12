@@ -13,10 +13,20 @@ impl Launcher {
         let wide = self.window_width >= crate::glass_home::WIDE;
         // Signed out, "who plays" would only repeat the Microsoft card's call to sign in.
         if self.accounts.selected().is_none() {
-            return div().child(self.glass_microsoft_card(cx).w_full());
+            return div()
+                .flex()
+                .flex_col()
+                .gap(px(16.))
+                .child(self.glass_microsoft_card(cx).w_full())
+                .child(self.glass_authlib_card().w_full());
         }
         let left = self.glass_who_plays();
-        let right = self.glass_microsoft_card(cx);
+        let right = div()
+            .flex()
+            .flex_col()
+            .gap(px(16.))
+            .child(self.glass_microsoft_card(cx))
+            .child(self.glass_authlib_card());
         if wide {
             div()
                 .flex()
@@ -32,6 +42,78 @@ impl Launcher {
                 .child(left.w_full().min_w_0().p(px(20.)))
                 .child(right.w_full())
         }
+    }
+
+    /// The authlib-injector (Yggdrasil) card: a second sign-in card beside the Microsoft one,
+    /// for ely.by, LittleSkin or a server of the player's own. Backend is wired
+    /// ([`account::sign_in_authlib`]); the form/sign-in button lands in a follow-up patch and
+    /// opens the ely.by signup page in the browser as the first useful action.
+    fn glass_authlib_card(&self) -> Div {
+        let t = self.theme;
+        let heading = tr("Authentication server").to_string();
+        let note = tr(
+            "Sign in through ely.by, LittleSkin or a server of your own (authlib-injector / \
+             Yggdrasil). Plays beside a Microsoft account that owns the game.",
+        );
+        let hint = tr(
+            "Backend wired: authenticate, refresh, validate, invalidate and join. The \
+             server/username/password form plugs in next.",
+        );
+        div()
+            .flex()
+            .flex_col()
+            .rounded(px(16.))
+            .bg(white(0.045))
+            .border_1()
+            .border_color(white(ui::edge::REST))
+            .p(px(24.))
+            .child(
+                div()
+                    .font_family(horizon_theme::glass::DISPLAY_FONT)
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_size(px(22.))
+                    .line_height(px(27.5))
+                    .text_color(white(ink::FULL))
+                    .child(heading),
+            )
+            .child(
+                ui::text(14., FontWeight::NORMAL, 0.65)
+                    .mt(px(8.))
+                    .line_height(px(21.7))
+                    .child(note),
+            )
+            .child(
+                keyboard(
+                    div()
+                        .id("glass-ely-signup")
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .gap(px(10.))
+                        .h(px(48.))
+                        .w_full()
+                        .mt(px(20.))
+                        .rounded(px(radius::ROW))
+                        .bg(white(0.08))
+                        .border_1()
+                        .border_color(white(ui::edge::REST))
+                        .cursor_pointer()
+                        .hover(|s| s.opacity(0.9))
+                        .font_family(horizon_theme::glass::FONT)
+                        .text_size(px(15.))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(white(ink::FULL))
+                        .child(tr("Create account at ely.by")),
+                    &t,
+                )
+                .on_click(move |_, _, cx| cx.open_url("https://account.ely.by/register")),
+            )
+            .child(
+                ui::text(12., FontWeight::NORMAL, 0.45)
+                    .mt(px(12.))
+                    .line_height(px(18.))
+                    .child(hint),
+            )
     }
 
     /// The player now.

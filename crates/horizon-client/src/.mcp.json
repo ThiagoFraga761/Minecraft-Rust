@@ -1,0 +1,37 @@
+{
+  "_comment": "Template do mcp.json (Linux). Copie para mcp.json e preencha as chaves. mcp.json é gitignored. Como alternativa a colar a chave aqui, use ${VAR} e exporte a variável no seu shell (ex: export OBSIDIAN_API_KEY=...).",
+  "mcpServers": {
+    "notion": {
+      "type": "http",
+      "url": "https://mcp.notion.com/mcp"
+    },
+    "figma": {
+      "type": "http",
+      "url": "https://mcp.figma.com/mcp"
+    },
+    "obsidian": {
+      "command": "uvx",
+      "args": [
+        "mcp-obsidian"
+      ],
+      "env": {
+        "OBSIDIAN_API_KEY": "897cc5bf0f7ca3bae48165810b111b4caf8fd534b054c74ff89b3f48baa48a7c",
+        "OBSIDIAN_HOST": "127.0.0.1",
+        "OBSIDIAN_VERIFY_SSL": "false",
+        "OBSIDIAN_PROTOCOL": "https",
+        "OBSIDIAN_PORT": "27124"
+      }
+    }
+  },
+  "_disabledMcpServers": {
+    "@21st-dev/magic": {
+      "command": "npx",
+      "args": [
+        "-y",
+        "@21st-dev/magic@latest",
+        "API_KEY=\"COLE_AQUI_SUA_CHAVE_21ST_DEV\""
+      ]
+    }
+  },
+  "_disabled_comment": "Servidores desativados: a chave ainda é placeholder e a conexão falha a cada sessão. Pegue a chave e mova a entrada de volta para mcpServers."
+}

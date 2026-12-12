@@ -602,7 +602,55 @@ impl Launcher {
             action,
             &t,
         ));
+        n += 1;
+        let (al_title, al_detail, al_action) = self.authlib_sign_in_parts(cx);
+        rows = rows.child(index_row(
+            n,
+            al_title,
+            Some(al_detail.into_any_element()),
+            al_action,
+            &t,
+        ));
         (rows, n)
+    }
+
+    /// authlib-injector sign-in (ely.by, LittleSkin or a server of the player's own): the entry
+    /// row the player sees under the Microsoft section. The backend
+    /// ([`account::sign_in_authlib`]) is wired; the username/password/server form plugs into
+    /// this row in a follow-up patch. The signup button opens ely.by's signup page in the
+    /// browser (ely.by has no JSON signup API and email verification is part of the flow).
+    pub(crate) fn authlib_sign_in_parts(
+        &self,
+        _cx: &mut Context<Self>,
+    ) -> (String, Div, Option<AnyElement>) {
+        let t = self.theme;
+        let detail = div()
+            .flex()
+            .flex_col()
+            .gap(px(4.))
+            .child(tr(
+                "Alternative sign-in through an authlib-injector server (ely.by, LittleSkin, a \
+                 server of your own). Plays beside a Microsoft account that owns the game.",
+            ))
+            .child(tr(
+                "Backend wired: /authserver/authenticate, refresh, validate, invalidate and the \
+                 /sessionserver join call all work. Server/username/password form lands in a \
+                 follow-up patch.",
+            ));
+        let actions = div().flex().gap(px(4.)).child(
+            button(
+                "ely-signup",
+                "Create account at ely.by",
+                Kind::Secondary,
+                &t,
+            )
+            .on_click(move |_, _, cx| cx.open_url("https://account.ely.by/register")),
+        );
+        (
+            tr("Authentication server").to_owned(),
+            detail,
+            Some(actions.into_any_element()),
+        )
     }
 
     /// The Microsoft accounts signed in here: each one's head, name and state, Play as,

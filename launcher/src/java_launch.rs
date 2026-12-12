@@ -20,6 +20,9 @@ pub struct Player {
     pub uuid: String,
     pub token: String,
     pub xuid: String,
+    /// An authlib-injector account's API root; none for Microsoft. The Java command gets it as
+    /// `-Dauthlibinjector.yggdrasil.root` beside the agent (set up by the launcher's Java path).
+    pub auth_server: Option<String>,
 }
 
 impl std::fmt::Debug for Player {

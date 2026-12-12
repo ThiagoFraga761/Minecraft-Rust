@@ -12,6 +12,7 @@
 //!
 //! The Azure app (client ID) is Horizon's own and is configuration: `HORIZON_MSA_CLIENT_ID` at
 //! build time, or at run time to override it. Without one, sign-in says it is not configured.
+pub mod authlib;
 pub mod session;
 
 use serde_json::{json, Value};
@@ -467,6 +468,18 @@ fn owns_game(ep: &Endpoints, token: &str) -> Result<bool, String> {
         }))
 }
 
+/// Which identity service an account came from: Microsoft (Xbox and the Minecraft services), or
+/// an authentication server of the authlib-injector kind (Yggdrasil: Ely.by, LittleSkin, a
+/// server of the player's own), whose address is [`Secrets::auth_server`]. Kept with the secrets,
+/// so accounts.json stays as it was; blobs written before it read as Microsoft.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Provider {
+    #[default]
+    Microsoft,
+    AuthlibInjector,
+}
+
 /// A Minecraft profile, as the launcher shows and remembers it (no secrets).
 #[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct Account {
@@ -535,6 +548,13 @@ pub struct Secrets {
     /// existed passed the same check at sign-in, which refuses everyone else.
     #[serde(default = "owned_at_sign_in")]
     owns: bool,
+    /// Which identity service this sign-in came from. Old blobs default to
+    /// [`Provider::Microsoft`], the only one there was.
+    #[serde(default)]
+    provider: Provider,
+    /// An authlib-injector account's API root (`https://…/api/yggdrasil`); none for Microsoft.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    auth_server: Option<String>,
 }
 fn owned_at_sign_in() -> bool {
     true
@@ -574,7 +594,36 @@ impl Secrets {
             minecraft_expires_at: mc.expires_at,
             xuid: mc.xuid,
             owns: true,
+            provider: Provider::Microsoft,
+            auth_server: None,
         }
+    }
+
+    /// An authlib-injector sign-in at the API root `root`: the access token where a Microsoft
+    /// sign-in keeps its Minecraft token, the client token where it keeps its refresh token.
+    /// Yggdrasil tokens carry no expiry: `/authserver/validate` says at each launch, and the date
+    /// here only makes Settings show a refresh after a long while. It never owns the game: the
+    /// server can't say whether Minecraft was bought.
+    pub(crate) fn authlib_from(root: &str, access_token: &str, client_token: &str) -> Self {
+        Self {
+            refresh_token: client_token.to_owned(),
+            sign_in_required: false,
+            minecraft_token: access_token.to_owned(),
+            minecraft_expires_at: now().saturating_add(30 * 86_400),
+            xuid: None,
+            owns: false,
+            provider: Provider::AuthlibInjector,
+            auth_server: Some(root.to_owned()),
+        }
+    }
+
+    pub fn provider(&self) -> Provider {
+        self.provider
+    }
+
+    /// The authlib-injector API root this account signs in at; none for Microsoft.
+    pub fn auth_server(&self) -> Option<&str> {
+        self.auth_server.as_deref()
     }
 }
 
@@ -586,6 +635,8 @@ enum Check {
     DoesNot(Secrets),
     /// No answer (no network, a sign-in that can't be renewed): the last answer stands.
     NoAnswer(String, Secrets),
+    /// An authlib-injector account whose server took its token: it may play, but owns nothing.
+    Plays(Account, Secrets),
 }
 
 /// Asks whether `account` owns the game, with a Minecraft token renewed through the refresh token
@@ -602,6 +653,9 @@ fn check_with(
     force: bool,
     progress: &dyn Fn(session::Phase),
 ) -> Check {
+    if secrets.provider == Provider::AuthlibInjector {
+        return check_authlib(account, secrets, force, progress);
+    }
     if secrets.sign_in_required {
         return Check::NoAnswer(SIGN_IN_AGAIN.into(), secrets);
     }
@@ -657,6 +711,48 @@ fn check_with(
                 ..secrets
             },
         ),
+    }
+}
+
+/// [`check_with`] for an authlib-injector account: `/authserver/validate`, and a refresh when the
+/// server refuses the token or one is asked for. A token the server no longer takes ends in Sign
+/// in again; no answer leaves it as it was. It never owns the game ([`Check::Plays`]).
+fn check_authlib(
+    account: &Account,
+    mut secrets: Secrets,
+    force: bool,
+    progress: &dyn Fn(session::Phase),
+) -> Check {
+    use session::Phase;
+    if secrets.sign_in_required {
+        return Check::NoAnswer(authlib::TOKEN_EXPIRED.into(), secrets);
+    }
+    let Some(root) = secrets.auth_server.clone() else {
+        secrets.sign_in_required = true;
+        return Check::NoAnswer(authlib::TOKEN_EXPIRED.into(), secrets);
+    };
+    progress(Phase::Minecraft);
+    let refresh = force
+        || match authlib::validate(&root, &secrets.minecraft_token, &secrets.refresh_token) {
+            Ok(holds) => !holds,
+            Err(e) => return Check::NoAnswer(e, secrets),
+        };
+    if !refresh {
+        return Check::Plays(account.clone(), secrets);
+    }
+    match authlib::refresh(&root, &secrets.minecraft_token, &secrets.refresh_token) {
+        Ok((renewed, _)) if renewed.uuid != account.uuid => {
+            secrets.sign_in_required = true;
+            Check::NoAnswer(
+                "The authentication server now names another profile. Sign in again.".into(),
+                secrets,
+            )
+        }
+        Ok((renewed, fresh)) => Check::Plays(renewed, fresh),
+        Err(e) => {
+            secrets.sign_in_required = e == authlib::TOKEN_EXPIRED;
+            Check::NoAnswer(e, secrets)
+        }
     }
 }
 
@@ -1891,10 +1987,19 @@ impl Accounts {
         }
     }
 
-    /// Sign out: the secrets leave the keychain, the account the list.
+    /// Sign out: the secrets leave the keychain, the account the list. An authlib-injector
+    /// account's server is also told to forget the token, on the side: no answer changes nothing.
     pub fn remove(&mut self, store: &dyn SecretStore, uuid: &str) -> Result<(), String> {
         let _operation = session::lock(store)?;
+        let authlib = secrets_in(store, uuid).filter(|s| s.provider == Provider::AuthlibInjector);
         store.delete(uuid)?;
+        if let Some(s) = authlib {
+            if let Some(root) = s.auth_server.clone() {
+                std::thread::spawn(move || {
+                    let _ = authlib::invalidate(&root, &s.minecraft_token, &s.refresh_token);
+                });
+            }
+        }
         self.accounts.retain(|a| a.uuid != uuid);
         if self.selected.as_deref() == Some(uuid) {
             self.selected = None;
@@ -2022,6 +2127,13 @@ pub fn launch(
                 pass.owner = Some((renewed, secrets.clone()));
                 (None, secrets)
             }
+            Check::Plays(renewed, secrets) => {
+                accounts.update(renewed.clone());
+                if plays {
+                    pass.session = Some((renewed, secrets.clone()));
+                }
+                (None, secrets)
+            }
             Check::DoesNot(secrets) => (Some(DOES_NOT_OWN.to_string()), secrets),
             Check::NoAnswer(e, secrets) => (Some(e), secrets),
         };
@@ -2058,7 +2170,9 @@ pub fn launch(
 
 /// The owner gate before the game starts: [`launch`], where the account that plays (the selected
 /// one, else the first) must own the game itself, by the services' answer or, when they can't be
-/// asked, its last one. Never another account's ownership for a name of its own.
+/// asked, its last one. Never another Microsoft account's ownership for a name of its own. An
+/// authlib-injector account is the one exception, as in other launchers: it owns nothing, so it
+/// plays only while a Microsoft account here owns the game ([`launch`] passed).
 pub fn launch_for_game(
     ep: &Endpoints,
     client_id: Option<&str>,
@@ -2072,7 +2186,9 @@ pub fn launch_for_game(
     let owns = accounts
         .selected()
         .and_then(|a| secrets_in(store, &a.uuid))
-        .is_some_and(|s| s.owns);
+        .is_some_and(|s| {
+            s.owns || (s.provider == Provider::AuthlibInjector && !s.sign_in_required)
+        });
     if owns {
         Ok(pass)
     } else {
@@ -2120,13 +2236,24 @@ pub fn write_session_file(
     #[cfg(unix)]
     std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
     let mut file = options.open(&path).map_err(|e| e.to_string())?;
-    let body = json!({
-        "name": account.name,
-        "uuid": account.uuid,
-        "access_token": secrets.minecraft_token,
-        "user_type": "msa",
-        "xuid": secrets.xuid,
-    });
+    let body = match secrets.provider {
+        Provider::Microsoft => json!({
+            "name": account.name,
+            "uuid": account.uuid,
+            "access_token": secrets.minecraft_token,
+            "user_type": "msa",
+            "xuid": secrets.xuid,
+        }),
+        // A Yggdrasil session: the game joins servers through `auth_server` (its API root)
+        // instead of Mojang's session server. A game from before reads `mojang` and refuses it.
+        Provider::AuthlibInjector => json!({
+            "name": account.name,
+            "uuid": account.uuid,
+            "access_token": secrets.minecraft_token,
+            "user_type": "mojang",
+            "auth_server": secrets.auth_server,
+        }),
+    };
     std::io::Write::write_all(&mut file, body.to_string().as_bytes()).map_err(|e| e.to_string())?;
     Ok(path)
 }
@@ -2302,6 +2429,75 @@ impl SignIn {
         self.cancel
             .store(true, std::sync::atomic::Ordering::Relaxed);
     }
+
+    /// An authlib-injector sign-in in the background: `server` as the player typed it (resolved
+    /// through ALI), the email or player name, and the password, which goes to the server's
+    /// `/authserver/authenticate` and is dropped when the thread ends. No code to show: it goes
+    /// from `Starting` through `Working` to `Done`. Needs no Microsoft sign-in configured.
+    pub fn start_authlib(server: String, username: String, password: String) -> Self {
+        use std::sync::atomic::Ordering;
+        let state = std::sync::Arc::new(Mutex::new(SignInState::Starting));
+        let cancel = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let (thread_state, thread_cancel) = (state.clone(), cancel.clone());
+        std::thread::spawn(move || {
+            let set = |s| *thread_state.lock().unwrap() = s;
+            let progress = |phase| set(SignInState::Working(phase));
+            let result = sign_in_authlib(&server, &username, password, &progress, &|| {
+                thread_cancel.load(Ordering::Relaxed)
+            });
+            set(SignInState::Done(result));
+        });
+        Self { state, cancel }
+    }
+}
+
+/// An authlib-injector sign-in, start to saved account: what [`SignIn::start_authlib`] runs on
+/// its thread and `account sign-in --server` in the terminal.
+pub fn sign_in_authlib(
+    server: &str,
+    username: &str,
+    password: String,
+    progress: &dyn Fn(session::Phase),
+    cancelled: &dyn Fn() -> bool,
+) -> Result<Account, String> {
+    if username.trim().is_empty() || password.is_empty() {
+        return Err("Type the username (or email) and the password.".into());
+    }
+    progress(session::Phase::Minecraft);
+    let (root, _) = authlib::resolve(server)?;
+    let (account, secrets) = authlib::authenticate(
+        &root,
+        username.trim(),
+        &password,
+        &authlib::fresh_client_token(),
+    )?;
+    drop(password);
+    progress(session::Phase::Queued);
+    let store = store();
+    let _operation = session::lock(store)?;
+    let mut accounts = Accounts::load();
+    if accounts.find(&account.uuid).is_some()
+        && secrets_in(store, &account.uuid).is_some_and(|s| s.provider == Provider::Microsoft)
+    {
+        // The same UUID as a Microsoft account here (a server that mirrors Mojang's profiles):
+        // keeping this one would drop that account's sign-in.
+        return Err(format!(
+            "{} is already signed in here with Microsoft. Sign it out first to use the authentication server's account.",
+            account.name
+        ));
+    }
+    accept_sign_in(
+        &mut accounts,
+        store,
+        None,
+        account.clone(),
+        &secrets,
+        cancelled,
+        progress,
+    )?;
+    progress(session::Phase::Saving);
+    accounts.save()?;
+    Ok(account)
 }
 
 /// What the game about to start gets from the accounts.
@@ -2500,7 +2696,7 @@ fn account_sessions_until(
                     accounts.update(renewed.clone());
                     (Some(renewed), secrets)
                 }
-                Check::DoesNot(secrets) => (None, secrets),
+                Check::DoesNot(secrets) | Check::Plays(_, secrets) => (None, secrets),
                 Check::NoAnswer(e, secrets) => {
                     eprintln!("{}'s session for splitscreen: {e}", account.name);
                     // Its token may still hold (no network): offered only while it does. A token
@@ -2578,6 +2774,7 @@ fn java_player_with(
         uuid: account.uuid,
         token: secrets.minecraft_token,
         xuid: secrets.xuid.unwrap_or_default(),
+        auth_server: secrets.auth_server,
     })
 }
 
