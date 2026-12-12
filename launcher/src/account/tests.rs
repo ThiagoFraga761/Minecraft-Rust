@@ -1151,6 +1151,85 @@ fn session_files_are_private_and_complete() {
 }
 
 #[test]
+fn an_armed_invalidate_guard_tells_the_authentication_server_on_drop() {
+    use std::io::{Read, Write};
+    use std::net::TcpListener;
+    use std::sync::{Arc, Mutex};
+    use std::time::{Duration, Instant};
+
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    let seen: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+    let log = seen.clone();
+    // One-shot listener: stop after 2 connections (one for the armed drop test, one safety).
+    std::thread::spawn(move || {
+        for mut stream in listener.incoming().flatten() {
+            let mut raw = Vec::new();
+            let mut buf = [0u8; 4096];
+            loop {
+                let n = stream.read(&mut buf).unwrap_or(0);
+                if n == 0 {
+                    break;
+                }
+                raw.extend_from_slice(&buf[..n]);
+                let Some(end) = raw.windows(4).position(|w| w == b"\r\n\r\n") else {
+                    continue;
+                };
+                let head = String::from_utf8_lossy(&raw[..end]).to_string();
+                let length = head
+                    .lines()
+                    .find_map(|l| {
+                        l.to_ascii_lowercase()
+                            .strip_prefix("content-length:")
+                            .map(|v| v.trim().parse::<usize>().unwrap_or(0))
+                    })
+                    .unwrap_or(0);
+                while raw.len() < end + 4 + length {
+                    let n = stream.read(&mut buf).unwrap_or(0);
+                    if n == 0 {
+                        break;
+                    }
+                    raw.extend_from_slice(&buf[..n]);
+                }
+                let body = String::from_utf8_lossy(&raw[end + 4..]).to_string();
+                log.lock().unwrap().push(body);
+                let _ = stream.write_all(
+                    b"HTTP/1.1 204 No Content\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                );
+                break;
+            }
+        }
+    });
+
+    // Armed drop: the invalidate thread fires, waits for the mock, posts the body.
+    {
+        let _guard = InvalidateOnDrop::new(url.clone(), "live-token".into(), "ct-1".into());
+    }
+    // Wait up to a second for the detached thread to land on the mock.
+    let deadline = Instant::now() + Duration::from_secs(1);
+    while Instant::now() < deadline && seen.lock().unwrap().is_empty() {
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    let bodies = seen.lock().unwrap().clone();
+    assert_eq!(bodies.len(), 1, "an armed drop invalidates once");
+    assert!(bodies[0].contains("live-token"));
+    assert!(bodies[0].contains("ct-1"));
+
+    // Disarmed drop: nothing reaches the mock.
+    {
+        let guard = InvalidateOnDrop::new(url, "unused-token".into(), "ct-2".into());
+        guard.disarm();
+    }
+    // Give the (non-existent) thread the same window to prove absence.
+    std::thread::sleep(Duration::from_millis(200));
+    assert_eq!(
+        seen.lock().unwrap().len(),
+        1,
+        "a disarmed drop does not invalidate",
+    );
+}
+
+#[test]
 fn yggdrasil_session_files_carry_their_auth_server() {
     let dir = std::env::temp_dir().join(format!("horizon-launcher-yggdrasil-{}", std::process::id()));
     let account = Account {

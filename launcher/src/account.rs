@@ -1988,16 +1988,20 @@ impl Accounts {
     }
 
     /// Sign out: the secrets leave the keychain, the account the list. An authlib-injector
-    /// account's server is also told to forget the token, on the side: no answer changes nothing.
+    /// account's server is also told to forget the token on a background thread, joined with
+    /// a short timeout so a launcher quit right after Sign out doesn't abandon the call
+    /// mid-request (the thread would die with the process). A slow or unreachable server
+    /// doesn't block the UI longer than that: the token expires on its own anyway.
     pub fn remove(&mut self, store: &dyn SecretStore, uuid: &str) -> Result<(), String> {
         let _operation = session::lock(store)?;
         let authlib = secrets_in(store, uuid).filter(|s| s.provider == Provider::AuthlibInjector);
         store.delete(uuid)?;
         if let Some(s) = authlib {
             if let Some(root) = s.auth_server.clone() {
-                std::thread::spawn(move || {
+                let handle = std::thread::spawn(move || {
                     let _ = authlib::invalidate(&root, &s.minecraft_token, &s.refresh_token);
                 });
+                wait_briefly(handle, INVALIDATE_TIMEOUT);
             }
         }
         self.accounts.retain(|a| a.uuid != uuid);
@@ -2006,6 +2010,30 @@ impl Accounts {
         }
         Ok(())
     }
+}
+
+/// How long [`Accounts::remove`] holds on the authlib-injector invalidate before giving up.
+/// Short enough to feel instant, long enough for a healthy round trip.
+const INVALIDATE_TIMEOUT: Duration = Duration::from_millis(1500);
+
+/// Join a thread with a deadline: returns when it is done, or when the deadline hits —
+/// whichever comes first. The thread keeps running past the deadline; the handle just
+/// stops being awaited here. Used so a slow auth server doesn't freeze Sign out.
+fn wait_briefly<T: Send + 'static>(
+    handle: std::thread::JoinHandle<T>,
+    deadline: Duration,
+) {
+    // Poll the handle: the std library has no join_timeout and spinning once every 50ms up to
+    // `deadline` keeps the launcher responsive without extra deps.
+    let start = std::time::Instant::now();
+    while start.elapsed() < deadline {
+        if handle.is_finished() {
+            let _ = handle.join();
+            return;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    // Let it keep running on its own; the HTTP call is harmless to orphan.
 }
 
 /// No account in the launcher owns Minecraft: Java Edition: the game must not start.
@@ -2451,6 +2479,41 @@ impl SignIn {
     }
 }
 
+/// A token we got from an authlib-injector server that is not yet saved anywhere: if this value
+/// is dropped — early return, panic unwind, cancellation — the token is handed back on a
+/// detached thread with [`authlib::invalidate`]. `disarm` is the one path out that keeps it,
+/// called once the Secrets have landed in the keychain (or the file store) and the account is
+/// in the list. Prevents dead tokens from piling up on the auth server across failed sign-ins.
+struct InvalidateOnDrop {
+    root: String,
+    access_token: String,
+    client_token: String,
+    armed: bool,
+}
+impl InvalidateOnDrop {
+    fn new(root: String, access_token: String, client_token: String) -> Self {
+        Self { root, access_token, client_token, armed: true }
+    }
+    fn disarm(mut self) {
+        self.armed = false;
+    }
+}
+impl Drop for InvalidateOnDrop {
+    fn drop(&mut self) {
+        if !self.armed {
+            return;
+        }
+        let (root, access, client) = (
+            std::mem::take(&mut self.root),
+            std::mem::take(&mut self.access_token),
+            std::mem::take(&mut self.client_token),
+        );
+        std::thread::spawn(move || {
+            let _ = authlib::invalidate(&root, &access, &client);
+        });
+    }
+}
+
 /// An authlib-injector sign-in, start to saved account: what [`SignIn::start_authlib`] runs on
 /// its thread and `account sign-in --server` in the terminal.
 pub fn sign_in_authlib(
@@ -2463,15 +2526,25 @@ pub fn sign_in_authlib(
     if username.trim().is_empty() || password.is_empty() {
         return Err("Type the username (or email) and the password.".into());
     }
+    if cancelled() {
+        return Err("cancelled".into());
+    }
     progress(session::Phase::Minecraft);
     let (root, _) = authlib::resolve(server)?;
-    let (account, secrets) = authlib::authenticate(
-        &root,
-        username.trim(),
-        &password,
-        &authlib::fresh_client_token(),
-    )?;
+    let client_token = authlib::fresh_client_token();
+    let (account, secrets) =
+        authlib::authenticate(&root, username.trim(), &password, &client_token)?;
     drop(password);
+    // From here on, a drop invalidates the token on the server: cancellation after
+    // authenticate, keychain refusal, duplicate-UUID bail, panic — all leak-free.
+    let guard = InvalidateOnDrop::new(
+        root.clone(),
+        secrets.minecraft_token.clone(),
+        client_token,
+    );
+    if cancelled() {
+        return Err("cancelled".into());
+    }
     progress(session::Phase::Queued);
     let store = store();
     let _operation = session::lock(store)?;
@@ -2497,6 +2570,8 @@ pub fn sign_in_authlib(
     )?;
     progress(session::Phase::Saving);
     accounts.save()?;
+    // Secrets saved, account in the list: the token is live and ours. Keep it.
+    guard.disarm();
     Ok(account)
 }
 
