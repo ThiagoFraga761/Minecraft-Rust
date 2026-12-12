@@ -14,12 +14,17 @@ pub const DEFAULT_DISCOVERY: &str = "https://discovery.minecraftservices.com/min
 /// A session file older than this is refused: it can't be replayed later.
 const MAX_SESSION_FILE_AGE: Duration = Duration::from_secs(120);
 
-/// A signed-in account (vanilla's User with type msa).
+/// A signed-in account (vanilla's User with type msa, or an authlib-injector
+/// Yggdrasil account: `auth_server` holds its API root; the session service
+/// call goes to that root's `sessionserver/session/minecraft/join` instead).
 pub struct AuthSession {
     pub name: String,
     pub uuid: u128,
     pub xuid: Option<String>,
     access_token: String,
+    /// `None` for a Microsoft account; `Some(api_root)` for an authlib-injector
+    /// one. No trailing slash.
+    auth_server: Option<String>,
 }
 impl std::fmt::Debug for AuthSession {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -47,13 +52,20 @@ impl AuthSession {
             uuid,
             xuid: None,
             access_token: access_token.to_owned(),
+            auth_server: None,
         }
     }
 
     pub fn access_token(&self) -> &str {
         &self.access_token
     }
-    /// The session file's JSON: {"name", "uuid", "access_token", "user_type": "msa", "xuid"}.
+    /// The API root for an authlib-injector session; `None` for a Microsoft one.
+    pub fn auth_server(&self) -> Option<&str> {
+        self.auth_server.as_deref()
+    }
+    /// The session file's JSON:
+    /// - Microsoft: {"name", "uuid", "access_token", "user_type": "msa", "xuid"}.
+    /// - authlib-injector: {"name", "uuid", "access_token", "user_type": "mojang", "auth_server"}.
     pub fn parse(text: &str) -> Result<Self, String> {
         let v: serde_json::Value =
             serde_json::from_str(text).map_err(|_| "the session is not valid JSON")?;
@@ -68,14 +80,24 @@ impl AuthSession {
         let access_token = field("access_token")
             .filter(|t| !t.is_empty())
             .ok_or("the session has no access token")?;
-        if field("user_type").is_some_and(|t| t != "msa") {
-            return Err("the session is not a Microsoft account session".into());
-        }
+        let user_type = field("user_type").unwrap_or("msa");
+        let auth_server = match user_type {
+            "msa" => None,
+            "mojang" => Some(
+                field("auth_server")
+                    .filter(|s| !s.is_empty())
+                    .ok_or("the session has no auth_server for a mojang account")?
+                    .trim_end_matches('/')
+                    .to_owned(),
+            ),
+            _ => return Err("the session is not a supported account type".into()),
+        };
         Ok(Self {
             name: name.to_owned(),
             uuid,
             xuid: field("xuid").map(str::to_owned),
             access_token: access_token.to_owned(),
+            auth_server,
         })
     }
     /// Read the session file the launcher wrote and delete it at once. It
@@ -236,6 +258,11 @@ pub fn endpoint(doc: &serde_json::Value, service: &str, name: &str) -> Option<St
 /// to no actions, as vanilla does. Blocks: call it off the main thread.
 pub fn fetch_account_status(session: &AuthSession) -> crate::ban_notice::AccountStatus {
     use crate::ban_notice::{AccountStatus, parse_profile_actions, parse_properties};
+    // Yggdrasil accounts have no services discovery and no ban / chat-profile
+    // properties endpoints: skip the fetch and leave the defaults.
+    if session.auth_server.is_some() {
+        return AccountStatus::default();
+    }
     let Ok(doc) = discovery() else {
         return AccountStatus::default();
     };
@@ -298,6 +325,9 @@ fn with_one_retry(
 /// MinecraftServicesSessionService.joinServer: tell the session service this
 /// account is joining the server whose hash is `server_hash`. Horizon tries
 /// twice when the service doesn't answer; vanilla asks the player to.
+/// For an authlib-injector account the call goes to the account's API root
+/// (`{auth_server}/sessionserver/session/minecraft/join`) in Yggdrasil's own
+/// shape; for a Microsoft account it goes through the services discovery.
 pub fn join_server(session: &AuthSession, server_hash: &str) -> Result<(), JoinError> {
     with_one_retry(
         || join_server_once(session, server_hash),
@@ -306,8 +336,13 @@ pub fn join_server(session: &AuthSession, server_hash: &str) -> Result<(), JoinE
 }
 
 fn join_server_once(session: &AuthSession, server_hash: &str) -> Result<(), JoinError> {
-    let doc = discovery()?;
-    let url = endpoint(&doc, "session", "join").ok_or(JoinError::Unavailable)?;
+    let url = match &session.auth_server {
+        Some(root) => format!("{root}/sessionserver/session/minecraft/join"),
+        None => {
+            let doc = discovery()?;
+            endpoint(&doc, "session", "join").ok_or(JoinError::Unavailable)?
+        }
+    };
     match agent()
         .post(&url)
         .set("Content-Type", "application/json; charset=utf-8")
@@ -768,6 +803,23 @@ mod tests {
         assert!(AuthSession::parse(r#"{"name":"A","uuid":"069a79f444e94726a5befca90e38aaf5","access_token":"t","user_type":"legacy"}"#).is_err());
         let s = AuthSession::parse(r#"{"name":"A","uuid":"069a79f444e94726a5befca90e38aaf5","access_token":"t","xuid":"25"}"#).unwrap();
         assert_eq!(s.xuid.as_deref(), Some("25"));
+    }
+
+    #[test]
+    fn mojang_session_carries_its_auth_server() {
+        let s = AuthSession::parse(
+            r#"{"name":"A","uuid":"069a79f444e94726a5befca90e38aaf5","access_token":"t","user_type":"mojang","auth_server":"https://authserver.ely.by/api/authlib-injector/"}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            s.auth_server(),
+            Some("https://authserver.ely.by/api/authlib-injector"),
+        );
+        // A mojang session without auth_server is refused: the game would have no server to join.
+        assert!(AuthSession::parse(
+            r#"{"name":"A","uuid":"069a79f444e94726a5befca90e38aaf5","access_token":"t","user_type":"mojang"}"#,
+        )
+        .is_err());
     }
 
     #[test]

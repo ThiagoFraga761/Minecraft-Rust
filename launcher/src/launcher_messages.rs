@@ -573,6 +573,21 @@ impl Launcher {
                 changed = true;
             }
         }
+        if let Some(sign_in) = &self.authlib_sign_in {
+            if let Some(state) = sign_in_change(&mut self.authlib_sign_in_state, sign_in.state()) {
+                if let SignInState::Done(Ok(ref account)) = state {
+                    self.accounts = Accounts::load();
+                    self.load_profile_heads();
+                    self.load_auth_statuses(false);
+                    // Authlib accounts don't own the game: the owner gate still applies to a
+                    // Microsoft account here. The field clears either way.
+                    self.authlib_user_input.set("".into());
+                    self.authlib_pass_input.set("".into());
+                    let _ = account; // name is already in accounts.json
+                }
+                changed = true;
+            }
+        }
         if self
             .checked
             .is_some_and(|at| at.elapsed() > backend::CHECK_EVERY)

@@ -523,6 +523,22 @@ struct Launcher {
     proxy_input: line_edit::LineEdit,
     proxy_focused: bool,
     proxy_focus: FocusHandle,
+    /// Settings' Authentication server form: the three fields (server, username, password) the
+    /// player types to sign in through authlib-injector (ely.by, LittleSkin, a server of their
+    /// own). The sign-in itself (`authlib_sign_in`) is tracked beside the Microsoft one.
+    authlib_server_input: line_edit::LineEdit,
+    authlib_server_focused: bool,
+    authlib_server_focus: FocusHandle,
+    authlib_user_input: line_edit::LineEdit,
+    authlib_user_focused: bool,
+    authlib_user_focus: FocusHandle,
+    authlib_pass_input: line_edit::LineEdit,
+    authlib_pass_focused: bool,
+    authlib_pass_focus: FocusHandle,
+    /// The authlib-injector sign-in in flight, like [`sign_in`] for Microsoft: the thread tracks
+    /// its state, the UI draws Working / Done from here, and the field clears on success.
+    authlib_sign_in: Option<account::SignIn>,
+    authlib_sign_in_state: Option<account::SignInState>,
     /// Opt-in data collection: the player's answer and Settings' section (`collection`).
     collection: collection::Collection,
     /// Settings' "Connect an AI agent" (`agents_page`).

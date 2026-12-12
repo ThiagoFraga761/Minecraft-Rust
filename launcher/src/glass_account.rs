@@ -18,7 +18,7 @@ impl Launcher {
                 .flex_col()
                 .gap(px(16.))
                 .child(self.glass_microsoft_card(cx).w_full())
-                .child(self.glass_authlib_card().w_full());
+                .child(self.glass_authlib_card(cx).w_full());
         }
         let left = self.glass_who_plays();
         let right = div()
@@ -26,7 +26,7 @@ impl Launcher {
             .flex_col()
             .gap(px(16.))
             .child(self.glass_microsoft_card(cx))
-            .child(self.glass_authlib_card());
+            .child(self.glass_authlib_card(cx));
         if wide {
             div()
                 .flex()
@@ -45,20 +45,236 @@ impl Launcher {
     }
 
     /// The authlib-injector (Yggdrasil) card: a second sign-in card beside the Microsoft one,
-    /// for ely.by, LittleSkin or a server of the player's own. Backend is wired
-    /// ([`account::sign_in_authlib`]); the form/sign-in button lands in a follow-up patch and
-    /// opens the ely.by signup page in the browser as the first useful action.
-    fn glass_authlib_card(&self) -> Div {
+    /// for ely.by, LittleSkin or a server of the player's own. Three fields (server, username,
+    /// password), a Sign in button and the signup link to ely.by. The sign-in itself runs on a
+    /// thread ([`account::SignIn::start_authlib`]); its state (`authlib_sign_in_state`) renders
+    /// here as Starting / Working / Done.
+    fn glass_authlib_card(&mut self, cx: &mut Context<Self>) -> Div {
         let t = self.theme;
         let heading = tr("Authentication server").to_string();
         let note = tr(
             "Sign in through ely.by, LittleSkin or a server of your own (authlib-injector / \
              Yggdrasil). Plays beside a Microsoft account that owns the game.",
         );
-        let hint = tr(
-            "Backend wired: authenticate, refresh, validate, invalidate and join. The \
-             server/username/password form plugs in next.",
+        let state = self.authlib_sign_in_state.clone();
+        let busy = matches!(
+            state,
+            Some(account::SignInState::Starting | account::SignInState::Working(_))
         );
+        let server_focused = self.authlib_server_focused;
+        let user_focused = self.authlib_user_focused;
+        let pass_focused = self.authlib_pass_focused;
+        let server_field = div()
+            .id("al-server")
+            .track_focus(&self.authlib_server_focus)
+            .flex()
+            .items_center()
+            .w_full()
+            .h(px(40.))
+            .px(px(12.))
+            .rounded(px(radius::ROW))
+            .overflow_hidden()
+            .bg(white(0.08))
+            .border_1()
+            .border_color(if server_focused {
+                white(ui::edge::ACTIVE)
+            } else {
+                white(ui::edge::REST)
+            })
+            .font_family(horizon_theme::glass::FONT)
+            .text_size(px(14.))
+            .cursor_text()
+            .child(line_edit::content_with(
+                &self.authlib_server_input,
+                &t,
+                server_focused,
+                false,
+                false,
+                tr("ely.by, littleskin, or https://example.com/api/yggdrasil").into(),
+            ))
+            .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
+                window.focus(&this.authlib_server_focus, cx);
+                cx.notify();
+            }))
+            .on_key_down(cx.listener(|this, ev: &KeyDownEvent, window, cx| {
+                match line_edit::handle(&mut this.authlib_server_input, ev, cx) {
+                    line_edit::Key::Pass => return,
+                    line_edit::Key::Escape => window.blur(cx),
+                    line_edit::Key::Enter => this.start_authlib_sign_in(),
+                    _ => {}
+                }
+                cx.stop_propagation();
+                cx.notify();
+            }));
+        let server_field = line_edit::mouse(server_field, cx, |this| &mut this.authlib_server_input);
+        let user_field = div()
+            .id("al-user")
+            .track_focus(&self.authlib_user_focus)
+            .flex()
+            .items_center()
+            .w_full()
+            .h(px(40.))
+            .px(px(12.))
+            .rounded(px(radius::ROW))
+            .overflow_hidden()
+            .bg(white(0.08))
+            .border_1()
+            .border_color(if user_focused {
+                white(ui::edge::ACTIVE)
+            } else {
+                white(ui::edge::REST)
+            })
+            .font_family(horizon_theme::glass::FONT)
+            .text_size(px(14.))
+            .cursor_text()
+            .child(line_edit::content(
+                &self.authlib_user_input,
+                &t,
+                user_focused,
+                false,
+                false,
+                "Username or email",
+            ))
+            .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
+                window.focus(&this.authlib_user_focus, cx);
+                cx.notify();
+            }))
+            .on_key_down(cx.listener(|this, ev: &KeyDownEvent, window, cx| {
+                match line_edit::handle(&mut this.authlib_user_input, ev, cx) {
+                    line_edit::Key::Pass => return,
+                    line_edit::Key::Escape => window.blur(cx),
+                    line_edit::Key::Enter => this.start_authlib_sign_in(),
+                    _ => {}
+                }
+                cx.stop_propagation();
+                cx.notify();
+            }));
+        let user_field = line_edit::mouse(user_field, cx, |this| &mut this.authlib_user_input);
+        let pass_field = div()
+            .id("al-pass")
+            .track_focus(&self.authlib_pass_focus)
+            .flex()
+            .items_center()
+            .w_full()
+            .h(px(40.))
+            .px(px(12.))
+            .rounded(px(radius::ROW))
+            .overflow_hidden()
+            .bg(white(0.08))
+            .border_1()
+            .border_color(if pass_focused {
+                white(ui::edge::ACTIVE)
+            } else {
+                white(ui::edge::REST)
+            })
+            .font_family(horizon_theme::glass::FONT)
+            .text_size(px(14.))
+            .cursor_text()
+            .child(line_edit::content(
+                &self.authlib_pass_input,
+                &t,
+                pass_focused,
+                false,
+                true,
+                "Password",
+            ))
+            .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
+                window.focus(&this.authlib_pass_focus, cx);
+                cx.notify();
+            }))
+            .on_key_down(cx.listener(|this, ev: &KeyDownEvent, window, cx| {
+                match line_edit::handle(&mut this.authlib_pass_input, ev, cx) {
+                    line_edit::Key::Pass => return,
+                    line_edit::Key::Escape => window.blur(cx),
+                    line_edit::Key::Enter => this.start_authlib_sign_in(),
+                    _ => {}
+                }
+                cx.stop_propagation();
+                cx.notify();
+            }));
+        let pass_field = line_edit::mouse(pass_field, cx, |this| &mut this.authlib_pass_input);
+        let status_line: Option<AnyElement> = match &state {
+            Some(account::SignInState::Starting) => Some(
+                ui::text(13., FontWeight::NORMAL, 0.70)
+                    .mt(px(12.))
+                    .child(tr("Starting sign-in…"))
+                    .into_any_element(),
+            ),
+            Some(account::SignInState::Working(phase)) => Some(
+                ui::text(13., FontWeight::NORMAL, 0.70)
+                    .mt(px(12.))
+                    .child(tr(phase.label()))
+                    .into_any_element(),
+            ),
+            Some(account::SignInState::Done(Ok(a))) => Some(
+                ui::text(13., FontWeight::NORMAL, 0.85)
+                    .mt(px(12.))
+                    .text_color(t.success)
+                    .child(trf("Signed in as {name}.", &[("name", &a.name)]))
+                    .into_any_element(),
+            ),
+            Some(account::SignInState::Done(Err(e))) => Some(
+                ui::text(13., FontWeight::NORMAL, 0.85)
+                    .mt(px(12.))
+                    .text_color(t.danger)
+                    .child(e.clone())
+                    .into_any_element(),
+            ),
+            _ => None,
+        };
+        let sign_in_label = if busy {
+            tr("Signing in…").to_string()
+        } else {
+            tr("Sign in").to_string()
+        };
+        let sign_in_btn = keyboard(
+            div()
+                .id("al-sign-in")
+                .flex()
+                .items_center()
+                .justify_center()
+                .gap(px(10.))
+                .h(px(44.))
+                .flex_1()
+                .rounded(px(radius::ROW))
+                .bg(gpui::white())
+                .cursor_pointer()
+                .hover(|s| s.opacity(0.9))
+                .font_family(horizon_theme::glass::FONT)
+                .text_size(px(14.))
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(gpui::rgb(0x100a1f))
+                .when(busy, |d| d.opacity(0.6))
+                .child(sign_in_label),
+            &t,
+        )
+        .on_click(cx.listener(|this, _, _, cx| {
+            this.start_authlib_sign_in();
+            cx.notify();
+        }));
+        let signup_btn = keyboard(
+            div()
+                .id("al-signup")
+                .flex()
+                .items_center()
+                .justify_center()
+                .gap(px(10.))
+                .h(px(44.))
+                .flex_1()
+                .rounded(px(radius::ROW))
+                .bg(white(0.08))
+                .border_1()
+                .border_color(white(ui::edge::REST))
+                .cursor_pointer()
+                .hover(|s| s.opacity(0.9))
+                .font_family(horizon_theme::glass::FONT)
+                .text_size(px(14.))
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(white(ink::FULL))
+                .child(tr("Create account at ely.by")),
+            &t,
+        )
+        .on_click(move |_, _, cx| cx.open_url("https://account.ely.by/register"));
         div()
             .flex()
             .flex_col()
@@ -82,37 +298,17 @@ impl Launcher {
                     .line_height(px(21.7))
                     .child(note),
             )
+            .child(div().mt(px(16.)).child(server_field))
+            .child(div().mt(px(8.)).child(user_field))
+            .child(div().mt(px(8.)).child(pass_field))
+            .children(status_line)
             .child(
-                keyboard(
-                    div()
-                        .id("glass-ely-signup")
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .gap(px(10.))
-                        .h(px(48.))
-                        .w_full()
-                        .mt(px(20.))
-                        .rounded(px(radius::ROW))
-                        .bg(white(0.08))
-                        .border_1()
-                        .border_color(white(ui::edge::REST))
-                        .cursor_pointer()
-                        .hover(|s| s.opacity(0.9))
-                        .font_family(horizon_theme::glass::FONT)
-                        .text_size(px(15.))
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(white(ink::FULL))
-                        .child(tr("Create account at ely.by")),
-                    &t,
-                )
-                .on_click(move |_, _, cx| cx.open_url("https://account.ely.by/register")),
-            )
-            .child(
-                ui::text(12., FontWeight::NORMAL, 0.45)
-                    .mt(px(12.))
-                    .line_height(px(18.))
-                    .child(hint),
+                div()
+                    .flex()
+                    .gap(px(8.))
+                    .mt(px(16.))
+                    .child(sign_in_btn)
+                    .child(signup_btn),
             )
     }
 

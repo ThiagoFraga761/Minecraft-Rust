@@ -601,6 +601,33 @@ impl Launcher {
         self.sign_in_target = None;
     }
 
+    /// Start an authlib-injector sign-in with what the player typed into the Authentication
+    /// server form. Trims the server and username; the password goes straight to the thread and
+    /// is cleared from the field here so it never lingers on screen longer than the Sign in
+    /// click. Cancels an earlier sign-in like [`cancel_sign_in`] does.
+    pub(crate) fn start_authlib_sign_in(&mut self) {
+        self.cancel_authlib_sign_in();
+        let server = self.authlib_server_input.text().trim().to_owned();
+        let username = self.authlib_user_input.text().trim().to_owned();
+        let password = self.authlib_pass_input.text().to_owned();
+        if server.is_empty() || username.is_empty() || password.is_empty() {
+            self.authlib_sign_in_state = Some(account::SignInState::Done(Err(
+                "Type the server, the username and the password.".into(),
+            )));
+            return;
+        }
+        self.authlib_pass_input.set("".into());
+        self.authlib_sign_in = Some(account::SignIn::start_authlib(server, username, password));
+        self.authlib_sign_in_state = Some(account::SignInState::Starting);
+    }
+
+    pub(crate) fn cancel_authlib_sign_in(&mut self) {
+        if let Some(old) = self.authlib_sign_in.take() {
+            old.cancel();
+        }
+        self.authlib_sign_in_state = None;
+    }
+
     pub(crate) fn choose_folder(&mut self, cx: &mut Context<Self>) {
         let paths = cx.prompt_for_paths(PathPromptOptions {
             files: false,
