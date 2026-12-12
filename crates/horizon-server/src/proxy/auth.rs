@@ -123,6 +123,9 @@ fn discovery_url() -> String {
 }
 
 /// HasJoinedMinecraftServer: `Ok(None)` when the player did not join with this hash.
+/// Discovery (when not overridden) runs once outside the retry; the verify call
+/// itself is tried once more when the service gave no answer, as the client's
+/// own join is. Any definitive answer (204 / 403 / 404 / parsed body) stands.
 fn has_joined(name: &str, hash: &str) -> Result<Option<Profile>, String> {
     let verify_url = match auth_server_override() {
         // authlib-injector's yggdrasil layout: {root}/sessionserver/session/minecraft/hasJoined.
@@ -143,13 +146,60 @@ fn has_joined(name: &str, hash: &str) -> Result<Option<Profile>, String> {
     };
     let separator = if verify_url.contains('?') { '&' } else { '?' };
     let query = format!("username={}&serverId={}", encode(name), encode(hash));
-    match agent()
-        .get(&format!("{verify_url}{separator}{query}"))
-        .call()
-    {
+    let request = format!("{verify_url}{separator}{query}");
+    with_one_retry(
+        || has_joined_once(&request),
+        Duration::from_millis(500),
+    )
+}
+
+/// One call to the verify endpoint: `Err(VerifyError::Unavailable)` only when the service
+/// answered nothing (so [`with_one_retry`] knows it is worth one more try). A `204 / 403 / 404`
+/// is the service saying no, kept as `Ok(None)` and not retried.
+fn has_joined_once(request: &str) -> Result<Option<Profile>, VerifyError> {
+    match agent().get(request).call() {
         Ok(response) => Ok(parse_joined(&response.into_string().unwrap_or_default())),
         Err(ureq::Error::Status(204 | 403 | 404, _)) => Ok(None),
-        Err(e) => Err(e.to_string()),
+        Err(e @ ureq::Error::Status(500.., _)) => Err(VerifyError::Unavailable(e.to_string())),
+        Err(ureq::Error::Transport(e)) => Err(VerifyError::Unavailable(e.to_string())),
+        Err(e) => Err(VerifyError::Final(e.to_string())),
+    }
+}
+
+/// Retry only when the service answered nothing. A definitive error stands.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum VerifyError {
+    Unavailable(String),
+    Final(String),
+}
+
+impl std::fmt::Display for VerifyError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Unavailable(s) | Self::Final(s) => f.write_str(s),
+        }
+    }
+}
+
+impl From<VerifyError> for String {
+    fn from(e: VerifyError) -> Self {
+        e.to_string()
+    }
+}
+
+/// A verify that got no answer is worth one more try — the same contract the client's own
+/// join uses. The second call's answer is final, Unavailable included.
+fn with_one_retry<T>(
+    mut op: impl FnMut() -> Result<T, VerifyError>,
+    pause: Duration,
+) -> Result<T, String> {
+    match op() {
+        Err(VerifyError::Unavailable(_)) => {
+            std::thread::sleep(pause);
+            op().map_err(Into::into)
+        }
+        Ok(v) => Ok(v),
+        Err(e) => Err(e.into()),
     }
 }
 
@@ -216,6 +266,42 @@ mod tests {
         assert!(!valid_name(""));
         assert!(!valid_name("a name"));
         assert!(!valid_name("seventeen_chars_xx"));
+    }
+
+    #[test]
+    fn verify_with_no_answer_is_tried_once_more() {
+        // Shape mirrors the client's a_join_with_no_answer_is_tried_once_more: Unavailable on
+        // the first call yields a second try, which stands.
+        let mut answers = vec![
+            Err::<Option<Profile>, VerifyError>(VerifyError::Unavailable("down".into())),
+            Ok(None),
+        ]
+        .into_iter();
+        let got = with_one_retry(|| answers.next().unwrap(), Duration::ZERO)
+            .expect("the second try's Ok(None) wins");
+        assert!(got.is_none());
+        // Two no-answers: the second is final (an error reaches the caller).
+        let mut asked = 0;
+        let twice = with_one_retry(
+            || {
+                asked += 1;
+                Err::<Option<Profile>, VerifyError>(VerifyError::Unavailable("still down".into()))
+            },
+            Duration::ZERO,
+        );
+        assert_eq!(asked, 2);
+        assert!(twice.is_err());
+        // A Final error is not retried.
+        let mut asked = 0;
+        let final_err = with_one_retry(
+            || {
+                asked += 1;
+                Err::<Option<Profile>, VerifyError>(VerifyError::Final("bad request".into()))
+            },
+            Duration::ZERO,
+        );
+        assert_eq!(asked, 1, "a final answer is not retried");
+        assert!(final_err.is_err());
     }
 
     #[test]

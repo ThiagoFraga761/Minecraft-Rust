@@ -323,17 +323,17 @@ pub fn join_request(session: &AuthSession, server_hash: &str) -> String {
     .to_string()
 }
 
-/// A join that got no answer is worth one more try, as leaving and joining
-/// again would be: `join` is safe to repeat, it only records the server's
-/// hash. Any other answer is the service's own and stands.
-fn with_one_retry(
-    mut join: impl FnMut() -> Result<(), JoinError>,
+/// A call that got no answer is worth one more try — a join only records the
+/// server's hash, and a verify only reads the session's state, so both are
+/// safe to repeat. Any other answer is the service's own and stands.
+fn with_one_retry<T>(
+    mut op: impl FnMut() -> Result<T, JoinError>,
     pause: Duration,
-) -> Result<(), JoinError> {
-    match join() {
+) -> Result<T, JoinError> {
+    match op() {
         Err(JoinError::Unavailable) => {
             std::thread::sleep(pause);
-            join()
+            op()
         }
         result => result,
     }
@@ -633,7 +633,9 @@ fn url_encode(text: &str) -> String {
 /// The session service's verify endpoint, asked by an online-mode server
 /// whether `name` joined with `server_hash` (and from `ip`, when the server
 /// prevents proxy connections). `Ok(None)`: it didn't, or the service said
-/// no; `Err(Unavailable)`: no answer.
+/// no; `Err(Unavailable)`: no answer, after one retry. Discovery runs once
+/// outside the retry: if the discovery document itself is missing, retrying
+/// a verify URL we can't build is pointless.
 pub fn has_joined(
     name: &str,
     server_hash: &str,
@@ -657,7 +659,15 @@ pub fn has_joined(
         query.push_str(&format!("&ip={}", url_encode(&ip.to_string())));
     }
     let separator = if url.contains('?') { '&' } else { '?' };
-    let body = match agent().get(&format!("{url}{separator}{query}")).call() {
+    let request = format!("{url}{separator}{query}");
+    with_one_retry(
+        || has_joined_once(&request),
+        Duration::from_millis(500),
+    )
+}
+
+fn has_joined_once(request: &str) -> Result<Option<JoinedProfile>, JoinError> {
+    let body = match agent().get(request).call() {
         Ok(response) => response.into_string().unwrap_or_default(),
         Err(ureq::Error::Status(status, response)) => {
             let error =
@@ -667,7 +677,10 @@ pub fn has_joined(
                 _ => Ok(None),
             };
         }
-        Err(ureq::Error::Transport(_)) => return Err(JoinError::Unavailable),
+        Err(ureq::Error::Transport(e)) => {
+            log::warn!("The session service's verify: {e}");
+            return Err(JoinError::Unavailable);
+        }
     };
     Ok(parse_joined(&body))
 }
@@ -721,6 +734,33 @@ mod tests {
         assert_eq!(joined(&[none.clone(), Ok(())]), (Ok(()), 2));
         // Twice without an answer: the message the player knows.
         assert_eq!(joined(&[none.clone(), none.clone()]), (none, 2));
+    }
+
+    #[test]
+    fn a_verify_with_no_answer_is_tried_once_more_too() {
+        // with_one_retry is generic now; the verify's T = Option<JoinedProfile>.
+        // Same contract: Unavailable retries once, any other answer stands.
+        let profile = Some(JoinedProfile {
+            uuid: UUID,
+            properties: Vec::new(),
+        });
+        let mut answers = vec![
+            Err::<Option<JoinedProfile>, JoinError>(JoinError::Unavailable),
+            Ok(profile.clone()),
+        ]
+        .into_iter();
+        assert_eq!(
+            with_one_retry(|| answers.next().unwrap(), Duration::ZERO).unwrap(),
+            profile,
+        );
+        // A "the player did not join" is final — not retried.
+        let mut asked = 0;
+        let mut once = || {
+            asked += 1;
+            Ok::<Option<JoinedProfile>, JoinError>(None)
+        };
+        assert_eq!(with_one_retry(&mut once, Duration::ZERO).unwrap(), None);
+        assert_eq!(asked, 1, "a service answer stands on the first call");
     }
 
     #[test]
