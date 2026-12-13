@@ -1869,6 +1869,18 @@ fn secrets_in(store: &dyn SecretStore, uuid: &str) -> Option<Secrets> {
         .and_then(|s| serde_json::from_str(&s).ok())
 }
 
+/// Which identity service this account's secrets came from, when the keychain still has them.
+/// Lets the UI pick the right card for an account without duplicating its parsing.
+pub fn provider_of(store: &dyn SecretStore, uuid: &str) -> Option<Provider> {
+    secrets_in(store, uuid).map(|s| s.provider())
+}
+
+/// The authlib-injector API root an account signs in at, when it is one and its secrets are
+/// still in `store`.
+pub fn auth_server_of(store: &dyn SecretStore, uuid: &str) -> Option<String> {
+    secrets_in(store, uuid).and_then(|s| s.auth_server().map(str::to_owned))
+}
+
 impl Accounts {
     pub(crate) fn path() -> PathBuf {
         crate::backend::data_dir().join("accounts.json")

@@ -661,6 +661,12 @@ impl Launcher {
         let mut n = 0;
         let selected = self.accounts.selected.clone();
         for (i, a) in self.accounts.accounts.clone().into_iter().enumerate() {
+            // Yggdrasil accounts go in the authlib card; its own rows show them.
+            if account::provider_of(account::store(), &a.uuid)
+                == Some(account::Provider::AuthlibInjector)
+            {
+                continue;
+            }
             let plays = selected.as_ref() == Some(&a.uuid);
             let uuid = a.uuid.clone();
             let mut actions = div().flex().gap(px(4.));
@@ -771,6 +777,100 @@ impl Launcher {
                                 row.child(div().child(tr(&s.message).to_string()))
                             })
                         })
+                        .into_any_element(),
+                ),
+                actions,
+                &t,
+            ));
+        }
+        (rows, n)
+    }
+
+    /// The signed-in authlib-injector (Yggdrasil) accounts, one row each, with Play as and
+    /// Sign out buttons. Mirrors [`Self::microsoft_rows`] in shape so both cards read the
+    /// same; the status line names the API root the account signs in at.
+    pub(crate) fn authlib_rows(&mut self, cx: &mut Context<Self>) -> (Div, usize) {
+        let t = self.theme;
+        let mut rows = div().flex().flex_col();
+        let mut n = 0;
+        let selected = self.accounts.selected.clone();
+        for (i, a) in self.accounts.accounts.clone().into_iter().enumerate() {
+            if account::provider_of(account::store(), &a.uuid)
+                != Some(account::Provider::AuthlibInjector)
+            {
+                continue;
+            }
+            let plays = selected.as_ref() == Some(&a.uuid);
+            let uuid = a.uuid.clone();
+            let server = account::auth_server_of(account::store(), &uuid);
+            let busy = self.auth_busy.contains_key(&uuid);
+            let mut actions = div().flex().gap(px(4.));
+            if plays {
+                actions = actions.child(
+                    button(format!("al-offline-{i}"), "Play offline", Kind::Ghost, &t).on_click(
+                        cx.listener(|this, _: &ClickEvent, _, cx| {
+                            let mut accounts = Accounts::load();
+                            accounts.selected = None;
+                            if accounts.save().is_ok() {
+                                this.accounts = accounts;
+                            }
+                            cx.notify();
+                        }),
+                    ),
+                );
+            } else {
+                let as_uuid = uuid.clone();
+                actions = actions.child(
+                    button(format!("al-select-{i}"), "Play as", Kind::Secondary, &t).on_click(
+                        cx.listener(move |this, _: &ClickEvent, _, cx| {
+                            this.play_as(&as_uuid);
+                            cx.notify();
+                        }),
+                    ),
+                );
+            }
+            let sign_out = button(format!("al-sign-out-{i}"), "Sign out", Kind::Ghost, &t);
+            actions = actions.child(if busy {
+                disabled(sign_out)
+            } else {
+                sign_out.on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                    let Some(generation) = this.begin_auth_job(&uuid) else {
+                        return;
+                    };
+                    let (tx, uuid) = (this.tx.clone(), uuid.clone());
+                    std::thread::spawn(move || {
+                        let mut accounts = Accounts::load();
+                        let _ = tx.send(Msg::AccountProgress(
+                            uuid.clone(),
+                            generation,
+                            account::session::Phase::SigningOut,
+                        ));
+                        let result = accounts
+                            .remove(account::store(), &uuid)
+                            .and_then(|()| accounts.save())
+                            .map(|()| accounts.has_owner(account::store()));
+                        let _ = tx.send(Msg::AccountRemoved(uuid, generation, result));
+                    });
+                    cx.notify();
+                }))
+            });
+            n += 1;
+            let status_label = if plays {
+                "Yggdrasil account · plays"
+            } else {
+                "Yggdrasil account"
+            };
+            let server_line = server
+                .as_deref()
+                .map(authlib_host_display)
+                .map(|host| div().child(host));
+            rows = rows.child(account_row(
+                Some(self.profile_heads.draw(Some(&a.uuid), 32., self.scale, &t)),
+                a.name.clone(),
+                Some(
+                    div()
+                        .child(tr(status_label))
+                        .children(server_line)
                         .into_any_element(),
                 ),
                 actions,
@@ -953,4 +1053,37 @@ impl Launcher {
         };
         (title, detail, action)
     }
+}
+
+/// A short, friendly form of an authlib-injector API root for a row's second line: strip the
+/// scheme, strip the Yggdrasil API suffix if the server tacks it on. Keeps whatever the player
+/// typed when it doesn't match either pattern.
+#[cfg(test)]
+mod authlib_host_display_tests {
+    use super::authlib_host_display;
+    #[test]
+    fn strips_scheme_and_yggdrasil_suffix() {
+        assert_eq!(authlib_host_display("https://ely.by/api/yggdrasil"), "ely.by");
+        assert_eq!(
+            authlib_host_display("http://littleskin.cn/api/yggdrasil/"),
+            "littleskin.cn"
+        );
+        assert_eq!(
+            authlib_host_display("https://example.com/auth"),
+            "example.com/auth"
+        );
+        assert_eq!(authlib_host_display("ely.by"), "ely.by");
+    }
+}
+
+pub(crate) fn authlib_host_display(root: &str) -> String {
+    let trimmed = root
+        .strip_prefix("https://")
+        .or_else(|| root.strip_prefix("http://"))
+        .unwrap_or(root);
+    let trimmed = trimmed
+        .strip_suffix("/api/yggdrasil")
+        .or_else(|| trimmed.strip_suffix("/api/yggdrasil/"))
+        .unwrap_or(trimmed);
+    trimmed.trim_end_matches('/').to_owned()
 }

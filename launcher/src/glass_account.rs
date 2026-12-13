@@ -51,6 +51,10 @@ impl Launcher {
     /// here as Starting / Working / Done.
     fn glass_authlib_card(&mut self, cx: &mut Context<Self>) -> Div {
         let t = self.theme;
+        let (rows, has_authlib_rows) = {
+            let (r, n) = self.authlib_rows(cx);
+            (r, n > 0)
+        };
         let heading = tr("Authentication server").to_string();
         let note = tr(
             "Sign in through ely.by, LittleSkin or a server of your own (authlib-injector / \
@@ -220,6 +224,11 @@ impl Launcher {
             &t,
         )
         .on_click(move |_, _, cx| cx.open_url("https://account.ely.by/register"));
+        let (rows_flat, _) = if has_authlib_rows {
+            ui::flat_rows(|| (rows, 1usize))
+        } else {
+            (div(), 0)
+        };
         div()
             .flex()
             .flex_col()
@@ -228,6 +237,9 @@ impl Launcher {
             .border_1()
             .border_color(white(ui::edge::REST))
             .p(px(24.))
+            .when(has_authlib_rows, |d| {
+                d.child(rows_flat.mx(px(-16.)).mt(px(-16.)).mb(px(16.)))
+            })
             .child(
                 div()
                     .font_family(horizon_theme::glass::DISPLAY_FONT)
