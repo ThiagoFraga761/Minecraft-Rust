@@ -159,7 +159,10 @@ impl Launcher {
                 ui::text(13., FontWeight::NORMAL, 0.85)
                     .mt(px(12.))
                     .text_color(t.danger)
-                    .child(e.clone())
+                    // Error messages come back as plain strings (authlib constants, "cancelled",
+                    // the duplicate-UUID bail with the account name interpolated in). tr() looks
+                    // each one up in the current language's table and falls back to English.
+                    .child(tr(e.as_str()).to_owned())
                     .into_any_element(),
             ),
             _ => None,
